@@ -469,12 +469,13 @@ EOF
   log_info "Baue MeeTwo Produktions-Frontend..."
   npm run build
 
-  # Für Plesk-Nutzer fertiges Nginx-Proxy-Snippet ablegen
+  # Für Plesk-Nutzer fertige Proxy-Snippets (Nginx & Apache) ablegen
   if [[ "${PLESK_DETECTED}" == "yes" ]]; then
     cat <<EOF > "${INSTALL_DIR}/plesk-nginx.conf"
-# In Plesk einfügen unter:
-# Domains -> ${NGINX_DOMAIN:-deinedomain.de} -> Hosting & DNS -> Apache & nginx -> Zusätzliche nginx-Anweisungen
-# Wichtig: Deaktiviere dort "Proxy-Modus" NICHT, oder leite direkt mit location / weiter:
+# OPTION A (Empfohlen — Nginx):
+# In Plesk unter: Domains -> ${NGINX_DOMAIN:-deinedomain.de} -> Hosting & DNS -> Apache & nginx
+# 1. Haken bei "Proxy-Modus" ENTFERNEN (deaktivieren)
+# 2. Ganz unten in "Zusätzliche nginx-Anweisungen" einfügen (NICHT bei HTTP/HTTPS Apache!):
 
 location / {
     proxy_pass http://127.0.0.1:${BACKEND_PORT};
@@ -490,6 +491,19 @@ location / {
     proxy_cache off;
     proxy_read_timeout 86400s;
 }
+EOF
+
+    cat <<EOF > "${INSTALL_DIR}/plesk-apache.conf"
+# OPTION B (Apache — falls kein Nginx aktiv ist oder du "Zusätzliche Anweisungen für HTTPS" nutzt):
+# In Plesk unter: Domains -> ${NGINX_DOMAIN:-deinedomain.de} -> Hosting & DNS -> Apache & nginx
+# In "Zusätzliche Anweisungen für HTTPS" (vhost_ssl.conf) einfügen:
+
+ProxyPreserveHost On
+ProxyRequests Off
+ProxyTimeout 86400
+ProxyPass / http://127.0.0.1:${BACKEND_PORT}/ flushpackets=on
+ProxyPassReverse / http://127.0.0.1:${BACKEND_PORT}/
+RequestHeader set X-Forwarded-Proto "https"
 EOF
   fi
 
@@ -697,7 +711,9 @@ print_summary() {
   if [[ "${PLESK_DETECTED}" == "yes" ]]; then
     echo -e "${YELLOW}${BOLD}=== WICHTIGE PLESK-SCHRITTE (2 Minuten) ===${NC}"
     echo -e "1. Öffne in Plesk deine Domain ${BOLD}${NGINX_DOMAIN:-deinedomain.de}${NC} -> ${BOLD}SSL/TLS-Zertifikate${NC} -> Let's Encrypt installieren & HTTPS-Weiterleitung aktivieren."
-    echo -e "2. Öffne ${BOLD}Hosting & DNS -> Apache & nginx-Einstellungen -> Zusätzliche nginx-Anweisungen${NC} und füge den Inhalt aus ${BOLD}${INSTALL_DIR}/plesk-nginx.conf${NC} ein:"
+    echo -e "2. Öffne ${BOLD}Hosting & DNS -> Apache & nginx-Einstellungen${NC}:"
+    echo -e "   - ${BOLD}Option A (Nginx, empfohlen):${NC} Haken bei ${BOLD}Proxy-Modus${NC} entfernen und den Inhalt aus ${BOLD}${INSTALL_DIR}/plesk-nginx.conf${NC} ganz unten bei ${BOLD}Zusätzliche nginx-Anweisungen${NC} einfügen (NICHT bei Apache HTTP/HTTPS!)."
+    echo -e "   - ${BOLD}Option B (Apache):${NC} Falls nur Apache genutzt wird, den Inhalt aus ${BOLD}${INSTALL_DIR}/plesk-apache.conf${NC} bei ${BOLD}Zusätzliche Anweisungen für HTTPS${NC} einfügen."
     echo ""
     cat "${INSTALL_DIR}/plesk-nginx.conf"
     echo ""
