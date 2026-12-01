@@ -1,0 +1,8 @@
+{
+  "name": "MeeTwo",
+  "description": "MeeTwo — Globale Multi-Server Discord Bot Plattform in 8 Sprachen mit 22 kostenlosen Modulen, Moderation-Logs, Custom Commands, Server-Generator, RBAC, OAuth2 und optionaler 2FA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
