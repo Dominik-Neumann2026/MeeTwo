@@ -458,7 +458,10 @@ EOF
 
   cd "${INSTALL_DIR}"
   log_info "Installiere alle npm-Abhängigkeiten..."
-  npm install --no-audit --no-fund
+  if ! npm install --no-audit --no-fund; then
+    log_warn "Peer-Dependency-Konflikt erkannt – wiederhole Installation mit --legacy-peer-deps..."
+    npm install --no-audit --no-fund --legacy-peer-deps
+  fi
 
   log_info "Synchronisiere PostgreSQL-Tabellen (Drizzle ORM)..."
   npx drizzle-kit push --config=src/db/drizzle.config.ts --force
