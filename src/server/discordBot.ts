@@ -4,6 +4,10 @@ import {
   EmbedBuilder,
   GatewayIntentBits,
   PermissionsBitField,
+  REST,
+  Routes,
+  SlashCommandBuilder,
+  type ChatInputCommandInteraction,
   type TextChannel,
 } from 'discord.js';
 import {
@@ -47,6 +51,275 @@ export function getBotRuntimeStatus() {
   };
 }
 
+function buildGlobalSlashCommands() {
+  return [
+    new SlashCommandBuilder()
+      .setName('ban')
+      .setDescription('Bannt ein Mitglied dauerhaft vom Server')
+      .addUserOption((o) => o.setName('user').setDescription('Ziel-Mitglied').setRequired(true))
+      .addStringOption((o) => o.setName('reason').setDescription('Grund').setRequired(false)),
+    new SlashCommandBuilder()
+      .setName('kick')
+      .setDescription('Entfernt ein Mitglied vom Server')
+      .addUserOption((o) => o.setName('user').setDescription('Ziel-Mitglied').setRequired(true))
+      .addStringOption((o) => o.setName('reason').setDescription('Grund').setRequired(false)),
+    new SlashCommandBuilder()
+      .setName('mute')
+      .setDescription('Versetzt ein Mitglied in den Timeout')
+      .addUserOption((o) => o.setName('user').setDescription('Ziel-Mitglied').setRequired(true))
+      .addIntegerOption((o) =>
+        o.setName('minutes').setDescription('Dauer in Minuten (Standard: 10)').setRequired(false)
+      )
+      .addStringOption((o) => o.setName('reason').setDescription('Grund').setRequired(false)),
+    new SlashCommandBuilder()
+      .setName('unmute')
+      .setDescription('Hebt das Timeout eines Mitglieds auf')
+      .addUserOption((o) => o.setName('user').setDescription('Ziel-Mitglied').setRequired(true)),
+    new SlashCommandBuilder()
+      .setName('warn')
+      .setDescription('Verwarnt ein Mitglied und protokolliert im Mod-Log')
+      .addUserOption((o) => o.setName('user').setDescription('Ziel-Mitglied').setRequired(true))
+      .addStringOption((o) => o.setName('reason').setDescription('Grund').setRequired(false)),
+    new SlashCommandBuilder()
+      .setName('infractions')
+      .setDescription('Zeigt die Verwarnungen eines Mitglieds')
+      .addUserOption((o) => o.setName('user').setDescription('Mitglied').setRequired(true)),
+    new SlashCommandBuilder()
+      .setName('clear')
+      .setDescription('Löscht die letzten Nachrichten im Kanal')
+      .addIntegerOption((o) =>
+        o.setName('amount').setDescription('Anzahl (1-100)').setMinValue(1).setMaxValue(100).setRequired(true)
+      ),
+    new SlashCommandBuilder()
+      .setName('slowmode')
+      .setDescription('Setzt den Langsammodus im aktuellen Kanal')
+      .addIntegerOption((o) =>
+        o.setName('seconds').setDescription('Sekunden (0 zum Deaktivieren)').setMinValue(0).setMaxValue(21600).setRequired(true)
+      ),
+    new SlashCommandBuilder().setName('lock').setDescription('Sperrt den aktuellen Kanal'),
+    new SlashCommandBuilder().setName('unlock').setDescription('Entsperrt den aktuellen Kanal'),
+    new SlashCommandBuilder()
+      .setName('rank')
+      .setDescription('Zeigt Level, XP und Server-Rang an')
+      .addUserOption((o) => o.setName('user').setDescription('Mitglied').setRequired(false)),
+    new SlashCommandBuilder().setName('leaderboard').setDescription('Zeigt die Top-XP-Rangliste des Servers'),
+    new SlashCommandBuilder().setName('daily').setDescription('Sammelt die tägliche Server-Währung ein'),
+    new SlashCommandBuilder().setName('work').setDescription('Verdient Server-Währung durch Arbeit'),
+    new SlashCommandBuilder().setName('balance').setDescription('Zeigt deinen aktuellen Kontostand'),
+    new SlashCommandBuilder()
+      .setName('giveaway')
+      .setDescription('Startet ein Gewinnspiel im aktuellen Kanal')
+      .addStringOption((o) => o.setName('prize').setDescription('Gewinn').setRequired(true)),
+    new SlashCommandBuilder()
+      .setName('ticket')
+      .setDescription('Erstellt ein neues Support-Ticket')
+      .addStringOption((o) => o.setName('subject').setDescription('Anliegen').setRequired(true)),
+    new SlashCommandBuilder()
+      .setName('poll')
+      .setDescription('Erstellt eine Abstimmung mit Reaktionen')
+      .addStringOption((o) => o.setName('question').setDescription('Frage').setRequired(true)),
+    new SlashCommandBuilder()
+      .setName('play')
+      .setDescription('Fügt einen Song zur Musik-Warteschlange hinzu')
+      .addStringOption((o) => o.setName('query').setDescription('Song oder URL').setRequired(true)),
+    new SlashCommandBuilder().setName('skip').setDescription('Überspringt den aktuellen Song'),
+    new SlashCommandBuilder()
+      .setName('birthday')
+      .setDescription('Speichert deinen Geburtstag')
+      .addStringOption((o) => o.setName('date').setDescription('Datum (TT.MM.)').setRequired(true)),
+    new SlashCommandBuilder()
+      .setName('remind')
+      .setDescription('Erstellt eine Erinnerung')
+      .addStringOption((o) => o.setName('text').setDescription('Erinnerungstext').setRequired(true)),
+    new SlashCommandBuilder()
+      .setName('search')
+      .setDescription('Durchsucht Web/Wiki direkt im Chat')
+      .addStringOption((o) => o.setName('query').setDescription('Suchbegriff').setRequired(true)),
+    new SlashCommandBuilder()
+      .setName('crypto')
+      .setDescription('Zeigt Status für ein Krypto-Symbol')
+      .addStringOption((o) => o.setName('symbol').setDescription('Token-Symbol').setRequired(true)),
+  ].map((cmd) => cmd.toJSON());
+}
+
+async function handleSlashInteraction(interaction: ChatInputCommandInteraction) {
+  if (!interaction.guild) {
+    await interaction.reply({ content: 'Dieser Befehl funktioniert nur auf einem Discord-Server.', ephemeral: true });
+    return;
+  }
+
+  const guildRecord = await getGuildByDiscordId(interaction.guild.id);
+  if (!guildRecord) {
+    await interaction.reply({
+      content: 'Dieser Server ist noch nicht im MeeTwo Dashboard verbunden. Verbinde ihn zuerst im Web-Dashboard.',
+      ephemeral: true,
+    });
+    return;
+  }
+
+  const cmd = interaction.commandName;
+  const actorName = interaction.user.username;
+
+  // Real Discord moderation enforcement when invoked in Discord
+  try {
+    if (cmd === 'ban') {
+      if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.BanMembers)) {
+        await interaction.reply({ content: 'Du benötigst die Berechtigung „Mitglieder bannen“.', ephemeral: true });
+        return;
+      }
+      const targetUser = interaction.options.getUser('user', true);
+      const reason = interaction.options.getString('reason') || 'Kein Grund angegeben';
+      await interaction.guild.members.ban(targetUser.id, { reason });
+      const res = await executeCommandEngine(guildRecord.id, `/ban @${targetUser.username} ${reason}`, actorName);
+      await interaction.reply({ content: res.reply });
+      return;
+    }
+
+    if (cmd === 'kick') {
+      if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.KickMembers)) {
+        await interaction.reply({ content: 'Du benötigst die Berechtigung „Mitglieder kicken“.', ephemeral: true });
+        return;
+      }
+      const targetUser = interaction.options.getUser('user', true);
+      const reason = interaction.options.getString('reason') || 'Kein Grund angegeben';
+      const member = await interaction.guild.members.fetch(targetUser.id).catch(() => null);
+      if (member?.kickable) await member.kick(reason);
+      const res = await executeCommandEngine(guildRecord.id, `/kick @${targetUser.username} ${reason}`, actorName);
+      await interaction.reply({ content: res.reply });
+      return;
+    }
+
+    if (cmd === 'mute') {
+      if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ModerateMembers)) {
+        await interaction.reply({ content: 'Du benötigst die Berechtigung „Mitglieder in Timeout versetzen“.', ephemeral: true });
+        return;
+      }
+      const targetUser = interaction.options.getUser('user', true);
+      const minutes = interaction.options.getInteger('minutes') ?? 10;
+      const reason = interaction.options.getString('reason') || `${minutes}m Timeout`;
+      const member = await interaction.guild.members.fetch(targetUser.id).catch(() => null);
+      if (member?.moderatable) await member.timeout(minutes * 60 * 1000, reason);
+      const res = await executeCommandEngine(guildRecord.id, `/mute @${targetUser.username} ${reason}`, actorName);
+      await interaction.reply({ content: res.reply });
+      return;
+    }
+
+    if (cmd === 'unmute') {
+      if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ModerateMembers)) {
+        await interaction.reply({ content: 'Fehlende Moderationsberechtigung.', ephemeral: true });
+        return;
+      }
+      const targetUser = interaction.options.getUser('user', true);
+      const member = await interaction.guild.members.fetch(targetUser.id).catch(() => null);
+      if (member?.moderatable) await member.timeout(null, 'Unmuted via MeeTwo');
+      const res = await executeCommandEngine(guildRecord.id, `/unmute @${targetUser.username}`, actorName);
+      await interaction.reply({ content: res.reply });
+      return;
+    }
+
+    if (cmd === 'clear') {
+      if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageMessages)) {
+        await interaction.reply({ content: 'Du benötigst die Berechtigung „Nachrichten verwalten“.', ephemeral: true });
+        return;
+      }
+      const amount = interaction.options.getInteger('amount', true);
+      if (interaction.channel && interaction.channel.type === ChannelType.GuildText) {
+        await interaction.channel.bulkDelete(amount, true).catch(() => {});
+      }
+      const res = await executeCommandEngine(guildRecord.id, `/clear ${amount}`, actorName);
+      await interaction.reply({ content: res.reply, ephemeral: true });
+      return;
+    }
+
+    if (cmd === 'slowmode') {
+      if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageChannels)) {
+        await interaction.reply({ content: 'Du benötigst die Berechtigung „Kanäle verwalten“.', ephemeral: true });
+        return;
+      }
+      const seconds = interaction.options.getInteger('seconds', true);
+      if (interaction.channel && interaction.channel.type === ChannelType.GuildText) {
+        await interaction.channel.setRateLimitPerUser(seconds).catch(() => {});
+      }
+      const res = await executeCommandEngine(guildRecord.id, `/slowmode ${seconds}s`, actorName);
+      await interaction.reply({ content: res.reply });
+      return;
+    }
+
+    if (cmd === 'lock' || cmd === 'unlock') {
+      if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageChannels)) {
+        await interaction.reply({ content: 'Du benötigst die Berechtigung „Kanäle verwalten“.', ephemeral: true });
+        return;
+      }
+      if (interaction.channel && interaction.channel.type === ChannelType.GuildText) {
+        await interaction.channel.permissionOverwrites
+          .edit(interaction.guild.roles.everyone, {
+            SendMessages: cmd === 'unlock' ? null : false,
+          })
+          .catch(() => {});
+      }
+      const res = await executeCommandEngine(guildRecord.id, `/${cmd}`, actorName);
+      await interaction.reply({ content: res.reply });
+      return;
+    }
+
+    if (cmd === 'poll') {
+      const question = interaction.options.getString('question', true);
+      const embed = new EmbedBuilder()
+        .setTitle('Abstimmung')
+        .setDescription(question)
+        .setColor(0x5865f2)
+        .setFooter({ text: `Erstellt von ${actorName} · MeeTwo` })
+        .setTimestamp();
+      const msg = await interaction.reply({ embeds: [embed], fetchReply: true });
+      await msg.react('👍').catch(() => {});
+      await msg.react('👎').catch(() => {});
+      await executeCommandEngine(guildRecord.id, `/poll ${question}`, actorName);
+      return;
+    }
+
+    if (cmd === 'leaderboard') {
+      const snap = await getGuildSnapshot(guildRecord.id);
+      const top = snap.members.slice(0, 10);
+      const lines =
+        top.length > 0
+          ? top.map((m, idx) => `**#${idx + 1}** ${m.username} — Level **${m.level}** (${m.xp.toLocaleString()} XP)`).join('\n')
+          : 'Noch keine XP-Einträge vorhanden.';
+      const embed = new EmbedBuilder()
+        .setTitle(`🏆 ${guildRecord.name} — Rangliste`)
+        .setDescription(lines)
+        .setColor(0x5865f2)
+        .setTimestamp();
+      await interaction.reply({ embeds: [embed] });
+      await executeCommandEngine(guildRecord.id, '/leaderboard', actorName);
+      return;
+    }
+
+    // Generic command forwarding to unified command engine
+    const targetUser = interaction.options.getUser('user');
+    const textArg =
+      interaction.options.getString('reason') ||
+      interaction.options.getString('prize') ||
+      interaction.options.getString('subject') ||
+      interaction.options.getString('query') ||
+      interaction.options.getString('date') ||
+      interaction.options.getString('text') ||
+      interaction.options.getString('symbol') ||
+      '';
+
+    const rawCmd = `/${cmd}${targetUser ? ` @${targetUser.username}` : ''}${textArg ? ` ${textArg}` : ''}`;
+    const res = await executeCommandEngine(guildRecord.id, rawCmd, actorName);
+    await interaction.reply({ content: res.reply });
+  } catch (err) {
+    console.error(`Slash command /${cmd} failed:`, err);
+    if (!interaction.replied && !interaction.deferred) {
+      await interaction.reply({
+        content: 'Befehl konnte nicht ausgeführt werden. Prüfe die Rollen-Hierarchie und Bot-Berechtigungen.',
+        ephemeral: true,
+      });
+    }
+  }
+}
+
 export async function startDiscordBotIfConfigured(): Promise<void> {
   const token = process.env.DISCORD_BOT_TOKEN;
   if (!token || discordClient) {
@@ -60,14 +333,109 @@ export async function startDiscordBotIfConfigured(): Promise<void> {
         GatewayIntentBits.GuildMessages,
         GatewayIntentBits.MessageContent,
         GatewayIntentBits.GuildMembers,
+        GatewayIntentBits.GuildMessageReactions,
       ],
     });
 
-    discordClient.once('ready', (readyClient) => {
+    discordClient.once('ready', async (readyClient) => {
       botReady = true;
       botTag = readyClient.user.tag;
       connectedGuildCount = readyClient.guilds.cache.size;
       console.log(`MeeTwo Discord Bot connected as ${readyClient.user.tag} across ${connectedGuildCount} guilds`);
+
+      // Register all global Discord Slash Commands automatically
+      try {
+        const rest = new REST({ version: '10' }).setToken(token);
+        await rest.put(Routes.applicationCommands(readyClient.user.id), {
+          body: buildGlobalSlashCommands(),
+        });
+        console.log('MeeTwo global Slash Commands synchronized with Discord API.');
+      } catch (slashErr) {
+        console.error('Slash command registration warning:', slashErr);
+      }
+    });
+
+    discordClient.on('interactionCreate', async (interaction) => {
+      if (interaction.isChatInputCommand()) {
+        await handleSlashInteraction(interaction);
+      }
+    });
+
+    // Welcome, Auto-Role & Welcome DM
+    discordClient.on('guildMemberAdd', async (member) => {
+      const guildRecord = await getGuildByDiscordId(member.guild.id);
+      if (!guildRecord) return;
+      const welcome = guildRecord.modulesConfig.welcome;
+      if (!welcome.enabled) return;
+
+      // Auto-Role assignment
+      if (welcome.autoRoleName) {
+        const role = member.guild.roles.cache.find(
+          (r) => r.name.toLowerCase() === welcome.autoRoleName.toLowerCase()
+        );
+        if (role) {
+          await member.roles.add(role).catch(() => {});
+        }
+      }
+
+      const formatted = welcome.message
+        .replaceAll('{user}', `<@${member.id}>`)
+        .replaceAll('{server}', member.guild.name);
+
+      // Post to welcome channel
+      const targetCh = welcome.channelName.replace(/^#/, '').toLowerCase();
+      const ch = member.guild.channels.cache.find(
+        (c) => c.type === ChannelType.GuildText && c.name.toLowerCase() === targetCh
+      ) as TextChannel | undefined;
+
+      if (ch) {
+        const embed = new EmbedBuilder()
+          .setTitle(`Willkommen auf ${member.guild.name}`)
+          .setDescription(formatted)
+          .setColor(welcome.cardAccentColor as `#${string}`)
+          .setThumbnail(member.user.displayAvatarURL())
+          .setTimestamp();
+        await ch.send({ embeds: [embed] }).catch(() => {});
+      }
+
+      if (welcome.sendDm && welcome.dmMessage) {
+        const dmText = welcome.dmMessage
+          .replaceAll('{user}', member.user.username)
+          .replaceAll('{server}', member.guild.name);
+        await member.send(dmText).catch(() => {});
+      }
+
+      await createAuditLogEntry({
+        guildId: guildRecord.id,
+        logType: 'member',
+        severity: 'info',
+        action: 'MEMBER_JOINED',
+        actorName: 'MeeTwo Welcome',
+        targetName: member.user.username,
+        channelName: welcome.channelName,
+        details: `Beigetreten · Auto-Rolle: ${welcome.autoRoleName || 'Keine'}`,
+        postedToDiscord: Boolean(ch),
+      });
+    });
+
+    // Goodbye announcement
+    discordClient.on('guildMemberRemove', async (member) => {
+      const guildRecord = await getGuildByDiscordId(member.guild.id);
+      if (!guildRecord) return;
+      const welcome = guildRecord.modulesConfig.welcome;
+      if (!welcome.goodbyeEnabled) return;
+
+      const targetCh = welcome.channelName.replace(/^#/, '').toLowerCase();
+      const ch = member.guild.channels.cache.find(
+        (c) => c.type === ChannelType.GuildText && c.name.toLowerCase() === targetCh
+      ) as TextChannel | undefined;
+
+      if (ch) {
+        const text = welcome.goodbyeMessage
+          .replaceAll('{user}', member.user.username)
+          .replaceAll('{server}', member.guild.name);
+        await ch.send(text).catch(() => {});
+      }
     });
 
     discordClient.on('guildCreate', () => {
@@ -86,25 +454,49 @@ export async function startDiscordBotIfConfigured(): Promise<void> {
 
       const modules = guildRecord.modulesConfig;
       const locale = getBotLocale(guildRecord.language);
+      const channelTag = `#${'name' in message.channel ? message.channel.name : 'channel'}`;
 
-      // 1. Auto-Moderation check
+      // 1. Complete Auto-Moderation check
       if (modules.automod.enabled) {
-        const lower = message.content.toLowerCase();
+        const content = message.content;
+        const lower = content.toLowerCase();
         const hasBadWord =
           modules.automod.badWords &&
           modules.automod.badWordsList.some((w) => w.trim() && lower.includes(w.toLowerCase()));
         const hasInvite =
-          modules.automod.blockInvites && /(discord\.gg\/|discord\.com\/invite\/)/i.test(message.content);
+          modules.automod.blockInvites && /(discord\.gg\/|discord\.com\/invite\/)/i.test(content);
+        const hasExternalLink =
+          modules.automod.blockExternalLinks && /https?:\/\/\S+/i.test(content);
         const hasMassMention =
           modules.automod.massMentions &&
           message.mentions.users.size >= modules.automod.maxMentions;
+        const letters = content.replace(/[^a-zA-Z]/g, '');
+        const upperCount = content.replace(/[^A-Z]/g, '').length;
+        const hasAntiCaps =
+          modules.automod.antiCaps && letters.length >= 12 && upperCount / letters.length > 0.75;
+        const spoilerMatches = content.match(/\|\|[^|]+\|\|/g);
+        const hasSpoilerSpam =
+          modules.automod.antiSpoilerSpam && Boolean(spoilerMatches && spoilerMatches.length >= 4);
 
-        if (hasBadWord || hasInvite || hasMassMention) {
+        if (
+          hasBadWord ||
+          hasInvite ||
+          hasExternalLink ||
+          hasMassMention ||
+          hasAntiCaps ||
+          hasSpoilerSpam
+        ) {
           const reason = hasBadWord
             ? 'Blocked keyword detected'
             : hasInvite
             ? 'Unauthorized Discord invite link'
-            : `Mass mention (${message.mentions.users.size} users)`;
+            : hasExternalLink
+            ? 'External link blocked'
+            : hasMassMention
+            ? `Mass mention (${message.mentions.users.size} users)`
+            : hasAntiCaps
+            ? 'Excessive uppercase text'
+            : 'Spoiler spam detected';
 
           try {
             if (message.deletable) await message.delete();
@@ -131,7 +523,7 @@ export async function startDiscordBotIfConfigured(): Promise<void> {
             action: 'AUTO_MOD_TRIGGERED',
             actorName: 'MeeTwo Auto-Mod',
             targetName: message.author.username,
-            channelName: `#${'name' in message.channel ? message.channel.name : 'channel'}`,
+            channelName: channelTag,
             details: `${reason} · Action: ${modules.automod.punishment}`,
             postedToDiscord: posted,
           });
@@ -139,13 +531,40 @@ export async function startDiscordBotIfConfigured(): Promise<void> {
         }
       }
 
-      // 2. Leveling XP award
-      if (modules.leveling.enabled) {
+      // 2. Leveling XP award + Level-Up Announcement + Role Rewards
+      if (
+        modules.leveling.enabled &&
+        !modules.leveling.noXpChannels.some(
+          (ch) => ch.replace(/^#/, '').toLowerCase() === channelTag.replace(/^#/, '').toLowerCase()
+        )
+      ) {
         const xpGain = Math.round(15 * (modules.leveling.xpRate || 1));
-        await adjustMemberMetrics(guildRecord.id, message.author.username, {
+        const beforeSnap = await getGuildSnapshot(guildRecord.id);
+        const prevLevel =
+          beforeSnap.members.find(
+            (m) => m.username.toLowerCase() === message.author.username.toLowerCase()
+          )?.level ?? 1;
+
+        const updated = await adjustMemberMetrics(guildRecord.id, message.author.username, {
           xp: xpGain,
           messages: 1,
         });
+
+        if (updated.level > prevLevel) {
+          const msgText = modules.leveling.levelUpMessage
+            .replaceAll('{user}', `<@${message.author.id}>`)
+            .replaceAll('{level}', String(updated.level));
+          await message.channel.send(msgText).catch(() => {});
+
+          // Assign matching role rewards
+          const reward = modules.leveling.roleRewards.find((r) => r.level === updated.level);
+          if (reward && message.member) {
+            const role = message.guild.roles.cache.find(
+              (r) => r.name.toLowerCase() === reward.roleName.toLowerCase()
+            );
+            if (role) await message.member.roles.add(role).catch(() => {});
+          }
+        }
       }
 
       // 3. Prefix Command Execution
@@ -440,12 +859,15 @@ export async function executeCommandEngine(
     const member = snapshot.members.find((m) => m.username.toLowerCase() === target.toLowerCase());
     reply = locale.infractionsReply(target, member?.warnings ?? 0);
   } else if (cmd.name === 'rank') {
-    const member = snapshot.members[0];
+    const member =
+      snapshot.members.find((m) => m.username.toLowerCase() === target.toLowerCase()) ||
+      snapshot.members[0];
+    const rankIdx = member ? snapshot.members.findIndex((m) => m.id === member.id) + 1 : 1;
     reply = cmd.responseTemplate
       .replaceAll('{user}', member?.username || actorName)
       .replaceAll('{level}', String(member?.level ?? 1))
       .replaceAll('{xp}', (member?.xp ?? 0).toLocaleString())
-      .replaceAll('{rank}', '1');
+      .replaceAll('{rank}', String(rankIdx));
   } else if (cmd.name === 'daily') {
     const dailyAmount = guild.modulesConfig.economy.dailyAmount || 250;
     const updatedMember = await adjustMemberMetrics(guildId, actorName, {
@@ -496,7 +918,7 @@ export async function executeCommandEngine(
   } else if (cmd.name === 'remind') {
     reply = locale.reminderSet(actorName, fullArgs);
   } else if (cmd.name === 'crypto') {
-    reply = locale.cryptoQuote(restArgs[0] || 'BTC');
+    reply = locale.cryptoQuote(restArgs[0] || '');
   } else if (cmd.name === 'giveaway') {
     await updateGuildSettings(guildId, {
       modulesConfig: {

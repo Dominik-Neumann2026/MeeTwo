@@ -1,21 +1,14 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MeeTwo Discord Bot & Control Center — Vollautomatisches Installations-Skript
+# MeeTwo Discord Bot & Platform — Vollautomatisches Installations-Skript
 # Unterstützte Systeme:
 #   - Debian 11 (Bullseye), Debian 12 (Bookworm), Debian 13 (Trixie)
 #   - Ubuntu 24.04 (Noble), Ubuntu 25.04 / 25.10, Ubuntu 26.04
-#
-# Installiert automatisch ALLES Benötigte:
-#   - System-Pakete (curl, git, gnupg, openssl, build-essential, python3, ufw)
-#   - Node.js 22 LTS & npm
-#   - PostgreSQL Server + Datenbank + Benutzer + Drizzle Schema-Migration
-#   - MeeTwo npm-Pakete, Produktions-Build & Systemd-Service (Standard-Port 8500)
-#   - Nginx Reverse Proxy (inkl. SSE Live-Logs) & Certbot Let's Encrypt HTTPS
+#   - Automatische Plesk-Erkennung (zerstört KEINE Plesk Nginx/SSL-Konfiguration!)
 # ==============================================================================
 
 set -euo pipefail
 
-# Farben für Terminal-Ausgaben
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -38,7 +31,7 @@ fi
 export DEBIAN_FRONTEND=noninteractive
 
 # ==============================================================================
-# 1. Automatische Betriebssystem-Erkennung
+# 1. Automatische Betriebssystem- & Plesk-Erkennung
 # ==============================================================================
 detect_os() {
   if [[ ! -r /etc/os-release ]]; then
@@ -56,42 +49,46 @@ detect_os() {
   OS_PRETTY="${PRETTY_NAME:-${OS_ID} ${OS_VERSION_ID}}"
   ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
 
-  log_section "1. Betriebssystem-Erkennung"
-  log_info "Erkanntes System : ${BOLD}${OS_PRETTY}${NC} (${ARCH})"
-  log_info "ID / Version     : ${OS_ID} / ${OS_VERSION_ID} (Codename: ${OS_CODENAME})"
+  # Plesk-Erkennung
+  PLESK_DETECTED="no"
+  if [[ -d /usr/local/psa ]] || command -v plesk >/dev/null 2>&1 || dpkg -l plesk-core 2>/dev/null | grep -q '^ii'; then
+    PLESK_DETECTED="yes"
+  fi
+
+  log_section "1. System- & Panel-Erkennung"
+  log_info "Betriebssystem : ${BOLD}${OS_PRETTY}${NC} (${ARCH})"
+  log_info "ID / Version   : ${OS_ID} / ${OS_VERSION_ID} (Codename: ${OS_CODENAME})"
 
   case "${OS_ID}" in
     debian)
       case "${OS_MAJOR}" in
-        11|12|13)
-          log_ok "Unterstütztes Debian-System erkannt: Debian ${OS_MAJOR} (${OS_CODENAME})."
-          ;;
-        *)
-          log_warn "Debian ${OS_VERSION_ID} außerhalb 11/12/13 — Kompatibilitätsmodus aktiv."
-          ;;
+        11|12|13) log_ok "Unterstütztes Debian-System erkannt: Debian ${OS_MAJOR}." ;;
+        *) log_warn "Debian ${OS_VERSION_ID} außerhalb 11/12/13 — Kompatibilitätsmodus aktiv." ;;
       esac
       ;;
     ubuntu)
       case "${OS_MAJOR}" in
-        24|25|26)
-          log_ok "Unterstütztes Ubuntu-System erkannt: Ubuntu ${OS_VERSION_ID} (${OS_CODENAME})."
-          ;;
-        *)
-          log_warn "Ubuntu ${OS_VERSION_ID} außerhalb 24/25/26 — Kompatibilitätsmodus aktiv."
-          ;;
+        24|25|26) log_ok "Unterstütztes Ubuntu-System erkannt: Ubuntu ${OS_VERSION_ID}." ;;
+        *) log_warn "Ubuntu ${OS_VERSION_ID} außerhalb 24/25/26 — Kompatibilitätsmodus aktiv." ;;
       esac
       ;;
     *)
-      log_error "Nicht unterstütztes Betriebssystem: ${OS_PRETTY}."
-      log_error "Unterstützt werden Debian 11/12/13 sowie Ubuntu 24/25/26."
+      log_error "Nicht unterstütztes Betriebssystem: ${OS_PRETTY}. Unterstützt: Debian 11/12/13 & Ubuntu 24/25/26."
       exit 1
       ;;
   esac
+
+  if [[ "${PLESK_DETECTED}" == "yes" ]]; then
+    echo ""
+    log_warn "PLESK ERKANNT! Der Installer wechselt automatisch in den Plesk-Schutzmodus:"
+    log_info "  - System-Nginx, Ports 80/443, Certbot und Plesk-Firewall bleiben UNANGETASTET."
+    log_info "  - MeeTwo läuft sicher als eigener Dienst auf 127.0.0.1:8500."
+    log_info "  - Am Ende erhältst du die fertige Plesk-Nginx-Proxy-Regel (inkl. SSL It! & SSE)."
+  else
+    log_ok "Kein Plesk erkannt — Standalone-Modus mit optionalem Nginx + Certbot HTTPS aktiv."
+  fi
 }
 
-# ==============================================================================
-# Hilfsfunktionen für sichere Benutzereingaben
-# ==============================================================================
 prompt_default() {
   local prompt_text="$1"
   local default_val="$2"
@@ -141,7 +138,7 @@ env_escape() {
 }
 
 # ==============================================================================
-# 2. Interaktive Abfrage aller Bot-, Port-, HTTPS- & Datenbank-Daten
+# 2. Interaktive Konfiguration per Terminal
 # ==============================================================================
 collect_configuration() {
   log_section "2. MeeTwo Konfiguration (Terminal-Eingabe)"
@@ -164,8 +161,6 @@ collect_configuration() {
     exit 1
   fi
 
-  # HTTPS + Nginx + Certbot Abfrage (Standard: Ja!)
-  echo ""
   INSTALL_NGINX="no"
   INSTALL_SSL="no"
   HTTPS_MODE="443"
@@ -173,36 +168,49 @@ collect_configuration() {
   SSL_EMAIL=""
   BACKEND_PORT="${TARGET_PORT}"
 
-  if prompt_yes_no "Soll der Server direkt über HTTPS mit Nginx & Certbot (Let's Encrypt) eingerichtet werden?" "y"; then
-    INSTALL_NGINX="yes"
-    INSTALL_SSL="yes"
-    log_info "Hinweis: Deine Domain (A-Record) muss bereits auf diese Server-IP (${SERVER_IP}) zeigen."
-    prompt_default "Domain für HTTPS (z. B. bot.deinedomain.de)" "" NGINX_DOMAIN
-    if [[ -z "${NGINX_DOMAIN}" ]]; then
-      log_error "Für Let's Encrypt HTTPS wird eine gültige Domain benötigt."
-      exit 1
-    fi
-    prompt_default "E-Mail-Adresse für Let's Encrypt Zertifikat" "" SSL_EMAIL
-
+  if [[ "${PLESK_DETECTED}" == "yes" ]]; then
     echo ""
-    echo -e "${BOLD}Wie soll Port ${TARGET_PORT} mit HTTPS verwendet werden?${NC}"
-    echo -e "  ${CYAN}1)${NC} Standard HTTPS auf Port 443 (${GREEN}https://${NGINX_DOMAIN}${NC}) -> proxyt intern an MeeTwo auf Port ${TARGET_PORT} (Empfohlen)"
-    echo -e "  ${CYAN}2)${NC} HTTPS direkt auf Port ${TARGET_PORT} (${GREEN}https://${NGINX_DOMAIN}:${TARGET_PORT}${NC}) -> proxyt intern an MeeTwo auf Port $((TARGET_PORT + 1))"
-    prompt_default "Auswahl (1 oder 2)" "1" HTTPS_CHOICE
-
-    if [[ "${HTTPS_CHOICE}" == "2" ]]; then
-      HTTPS_MODE="custom"
-      BACKEND_PORT="$((TARGET_PORT + 1))"
-      APP_URL="https://${NGINX_DOMAIN}:${TARGET_PORT}"
-    else
-      HTTPS_MODE="443"
-      BACKEND_PORT="${TARGET_PORT}"
+    log_info "Plesk-Modus: SSL/HTTPS wird direkt über Plesk (SSL It! / Let's Encrypt) verwaltet."
+    prompt_default "Deine Plesk-Domain für MeeTwo (z. B. bot.deinedomain.de)" "" NGINX_DOMAIN
+    if [[ -n "${NGINX_DOMAIN}" ]]; then
       APP_URL="https://${NGINX_DOMAIN}"
+    else
+      prompt_default "Öffentliche URL (APP_URL)" "https://bot.deinedomain.de" APP_URL
     fi
-  else
-    BACKEND_PORT="${TARGET_PORT}"
-    prompt_default "Öffentliche URL (APP_URL)" "http://${SERVER_IP}:${TARGET_PORT}" APP_URL
     APP_URL="${APP_URL%/}"
+  else
+    echo ""
+    if prompt_yes_no "Soll der Server direkt über HTTPS mit Nginx & Certbot (Let's Encrypt) eingerichtet werden?" "y"; then
+      INSTALL_NGINX="yes"
+      INSTALL_SSL="yes"
+      log_info "Hinweis: Der DNS A-Record deiner Domain muss auf ${SERVER_IP} zeigen."
+      prompt_default "Domain für HTTPS (z. B. bot.deinedomain.de)" "" NGINX_DOMAIN
+      if [[ -z "${NGINX_DOMAIN}" ]]; then
+        log_error "Für Let's Encrypt HTTPS wird eine gültige Domain benötigt."
+        exit 1
+      fi
+      prompt_default "E-Mail-Adresse für Let's Encrypt" "" SSL_EMAIL
+
+      echo ""
+      echo -e "${BOLD}Wie soll Port ${TARGET_PORT} mit HTTPS genutzt werden?${NC}"
+      echo -e "  ${CYAN}1)${NC} Standard HTTPS auf Port 443 (${GREEN}https://${NGINX_DOMAIN}${NC}) -> intern an MeeTwo Port ${TARGET_PORT} (Empfohlen)"
+      echo -e "  ${CYAN}2)${NC} HTTPS direkt auf Port ${TARGET_PORT} (${GREEN}https://${NGINX_DOMAIN}:${TARGET_PORT}${NC}) -> intern an MeeTwo Port $((TARGET_PORT + 1))"
+      prompt_default "Auswahl (1 oder 2)" "1" HTTPS_CHOICE
+
+      if [[ "${HTTPS_CHOICE}" == "2" ]]; then
+        HTTPS_MODE="custom"
+        BACKEND_PORT="$((TARGET_PORT + 1))"
+        APP_URL="https://${NGINX_DOMAIN}:${TARGET_PORT}"
+      else
+        HTTPS_MODE="443"
+        BACKEND_PORT="${TARGET_PORT}"
+        APP_URL="https://${NGINX_DOMAIN}"
+      fi
+    else
+      BACKEND_PORT="${TARGET_PORT}"
+      prompt_default "Öffentliche URL (APP_URL)" "http://${SERVER_IP}:${TARGET_PORT}" APP_URL
+      APP_URL="${APP_URL%/}"
+    fi
   fi
 
   echo ""
@@ -217,7 +225,6 @@ collect_configuration() {
   echo -e "  ${GREEN}${BOLD}${APP_URL}/auth/discord/callback${NC}"
   echo ""
 
-  # Datenbank-Konfiguration
   if prompt_yes_no "PostgreSQL lokal auf diesem Server automatisch installieren & einrichten?" "y"; then
     INSTALL_LOCAL_PG="yes"
     SQL_HOST="127.0.0.1"
@@ -242,7 +249,6 @@ collect_configuration() {
     SQL_ADMIN_PASSWORD="${SQL_ADMIN_PASSWORD:-$SQL_PASSWORD}"
   fi
 
-  # Session Secret
   GENERATED_SESSION_SECRET="$(openssl rand -hex 32)"
   echo ""
   prompt_secret "Eigenes SESSION_SECRET (leer lassen für sichere Auto-Generierung)" SESSION_SECRET
@@ -251,10 +257,9 @@ collect_configuration() {
     log_ok "Sicheres 64-Zeichen SESSION_SECRET wurde automatisch erzeugt."
   fi
 
-  # Optional: Firebase / Google Login
   echo ""
   CONFIGURE_FIREBASE="no"
-  if prompt_yes_no "Möchtest du zusätzlich Google-Login über Firebase konfigurieren?" "n"; then
+  if prompt_yes_no "Zusätzlich Google-Login über Firebase konfigurieren?" "n"; then
     CONFIGURE_FIREBASE="yes"
     prompt_default "Firebase Project ID" "" FB_PROJECT_ID
     prompt_default "Firebase Web API Key" "" FB_API_KEY
@@ -262,11 +267,14 @@ collect_configuration() {
     prompt_default "Firebase App ID" "" FB_APP_ID
   fi
 
-  # Optional: UFW Firewall (Standard: Ja!)
-  echo ""
   CONFIGURE_UFW="no"
-  if prompt_yes_no "UFW Firewall automatisch einrichten (SSH + benötigte Web/HTTPS-Ports freigeben)?" "y"; then
-    CONFIGURE_UFW="yes"
+  if [[ "${PLESK_DETECTED}" == "no" ]]; then
+    echo ""
+    if prompt_yes_no "UFW Firewall automatisch einrichten (SSH + benötigte Web/HTTPS-Ports freigeben)?" "y"; then
+      CONFIGURE_UFW="yes"
+    fi
+  else
+    log_info "UFW wird im Plesk-Modus übersprungen, um die Plesk-Firewall nicht zu überschreiben."
   fi
 }
 
@@ -291,6 +299,15 @@ install_system_packages() {
     apt-get install -y apt-transport-https
   fi
 
+  # Bei Plesk prüfen, ob bereits Plesk Node 22 unter /opt/plesk/node/22/bin vorhanden ist
+  NODE_DIR=""
+  if [[ "${PLESK_DETECTED}" == "yes" && -x /opt/plesk/node/22/bin/node ]]; then
+    NODE_DIR="/opt/plesk/node/22/bin"
+    export PATH="${NODE_DIR}:${PATH}"
+    log_ok "Vorhandenes Plesk Node.js $(node -v) wird genutzt (System-Pakete bleiben unberührt)."
+    return
+  fi
+
   NEED_NODE="yes"
   if command -v node >/dev/null 2>&1; then
     CURRENT_NODE_MAJOR="$(node -v | sed -E 's/^v([0-9]+).*/\1/')"
@@ -303,7 +320,6 @@ install_system_packages() {
   fi
 
   if [[ "${NEED_NODE}" == "yes" ]]; then
-    log_info "Installiere Node.js 22 LTS über NodeSource (Debian 11–13 & Ubuntu 24–26 kompatibel)..."
     mkdir -p /etc/apt/keyrings
     curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
       | gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg
@@ -324,7 +340,7 @@ EOF
 # ==============================================================================
 setup_local_postgresql() {
   if [[ "${INSTALL_LOCAL_PG}" != "yes" ]]; then
-    log_info "Überspringe lokale PostgreSQL-Installation (externer Datenbank-Server gewählt)."
+    log_info "Überspringe lokale PostgreSQL-Installation."
     return
   fi
 
@@ -368,7 +384,6 @@ EOF
     su - postgres -c "psql -v ON_ERROR_STOP=1 -c 'CREATE DATABASE \"${SQL_DB_NAME}\" OWNER \"${SQL_USER}\";'"
   fi
 
-  # PostgreSQL 15/16/17/18 Rechte für Schema public
   su - postgres -c "psql -v ON_ERROR_STOP=1 -d \"${SQL_DB_NAME}\"" <<EOF
 ALTER SCHEMA public OWNER TO "${SQL_USER}";
 GRANT ALL PRIVILEGES ON DATABASE "${SQL_DB_NAME}" TO "${SQL_USER}";
@@ -379,7 +394,7 @@ EOF
 }
 
 # ==============================================================================
-# 5. MeeTwo Anwendung, .env, Abhängigkeiten, DB-Schema & Build
+# 5. MeeTwo Anwendung, .env, Abhängigkeiten, Schema & Build
 # ==============================================================================
 setup_application() {
   log_section "5. MeeTwo installieren, Schema migrieren & bauen"
@@ -393,7 +408,6 @@ setup_application() {
 
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   if [[ "${SCRIPT_DIR}" != "${INSTALL_DIR}" && -f "${SCRIPT_DIR}/package.json" && -f "${SCRIPT_DIR}/server.ts" ]]; then
-    log_info "Kopiere Projektdateien nach ${INSTALL_DIR}..."
     cp -a "${SCRIPT_DIR}/." "${INSTALL_DIR}/"
   fi
 
@@ -402,14 +416,12 @@ setup_application() {
     exit 1
   fi
 
-  log_info "Schreibe ${INSTALL_DIR}/.env (Port: ${BACKEND_PORT})..."
   cat <<EOF > "${INSTALL_DIR}/.env"
 NODE_ENV="production"
 PORT="${BACKEND_PORT}"
 APP_URL="$(env_escape "${APP_URL}")"
 SESSION_SECRET="$(env_escape "${SESSION_SECRET}")"
 
-# PostgreSQL Verbindung
 SQL_HOST="$(env_escape "${SQL_HOST}")"
 SQL_DB_NAME="$(env_escape "${SQL_DB_NAME}")"
 SQL_USER="$(env_escape "${SQL_USER}")"
@@ -417,7 +429,6 @@ SQL_PASSWORD="$(env_escape "${SQL_PASSWORD}")"
 SQL_ADMIN_USER="$(env_escape "${SQL_ADMIN_USER}")"
 SQL_ADMIN_PASSWORD="$(env_escape "${SQL_ADMIN_PASSWORD}")"
 
-# Discord Bot & OAuth2
 DISCORD_CLIENT_ID="$(env_escape "${DISCORD_CLIENT_ID}")"
 DISCORD_CLIENT_SECRET="$(env_escape "${DISCORD_CLIENT_SECRET}")"
 DISCORD_BOT_TOKEN="$(env_escape "${DISCORD_BOT_TOKEN}")"
@@ -434,7 +445,6 @@ EOF
   "authDomain": "$(env_escape "${FB_AUTH_DOMAIN}")"
 }
 EOF
-    log_ok "firebase-applet-config.json konfiguriert."
   elif [[ ! -f "${INSTALL_DIR}/firebase-applet-config.json" ]]; then
     cat <<'EOF' > "${INSTALL_DIR}/firebase-applet-config.json"
 {
@@ -447,15 +457,38 @@ EOF
   fi
 
   cd "${INSTALL_DIR}"
-
-  log_info "Installiere alle npm-Abhängigkeiten (inkl. discord.js, express, pg, drizzle-orm, react, vite)..."
+  log_info "Installiere alle npm-Abhängigkeiten..."
   npm install --no-audit --no-fund
 
-  log_info "Erstelle / aktualisiere PostgreSQL-Tabellen (Drizzle ORM)..."
+  log_info "Synchronisiere PostgreSQL-Tabellen (Drizzle ORM)..."
   npx drizzle-kit push --config=src/db/drizzle.config.ts --force
 
-  log_info "Erstelle Produktions-Build (Frontend)..."
+  log_info "Baue MeeTwo Produktions-Frontend..."
   npm run build
+
+  # Für Plesk-Nutzer fertiges Nginx-Proxy-Snippet ablegen
+  if [[ "${PLESK_DETECTED}" == "yes" ]]; then
+    cat <<EOF > "${INSTALL_DIR}/plesk-nginx.conf"
+# In Plesk einfügen unter:
+# Domains -> ${NGINX_DOMAIN:-deinedomain.de} -> Hosting & DNS -> Apache & nginx -> Zusätzliche nginx-Anweisungen
+# Wichtig: Deaktiviere dort "Proxy-Modus" NICHT, oder leite direkt mit location / weiter:
+
+location / {
+    proxy_pass http://127.0.0.1:${BACKEND_PORT};
+    proxy_http_version 1.1;
+    proxy_set_header Host \$host;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto \$scheme;
+    proxy_set_header Connection "";
+
+    # Erforderlich für Echtzeit-SSE-Logs (/api/guilds/*/events)
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 86400s;
+}
+EOF
+  fi
 
   chown -R meetwo:meetwo "${INSTALL_DIR}"
   chmod 600 "${INSTALL_DIR}/.env"
@@ -469,10 +502,11 @@ setup_systemd_service() {
   log_section "6. Systemd Hintergrunddienst (meetwo.service) einrichten"
 
   NPX_BIN="$(command -v npx)"
+  SERVICE_PATH_ENV="$(dirname "${NPX_BIN}"):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
   cat <<EOF > /etc/systemd/system/meetwo.service
 [Unit]
-Description=MeeTwo Discord Bot & Web Control Center
+Description=MeeTwo Discord Bot & Web Platform
 After=network-online.target postgresql.service
 Wants=network-online.target
 
@@ -483,6 +517,7 @@ Group=meetwo
 WorkingDirectory=${INSTALL_DIR}
 EnvironmentFile=${INSTALL_DIR}/.env
 Environment=NODE_ENV=production
+Environment=PATH=${SERVICE_PATH_ENV}
 ExecStart=${NPX_BIN} tsx ${INSTALL_DIR}/server.ts
 Restart=always
 RestartSec=5
@@ -498,10 +533,9 @@ EOF
   systemctl daemon-reload
   systemctl enable --now meetwo.service
 
-  log_info "Prüfe Healthcheck auf http://127.0.0.1:${BACKEND_PORT}/api/health ..."
   for _ in $(seq 1 20); do
     if curl -fsS "http://127.0.0.1:${BACKEND_PORT}/api/health" >/dev/null 2>&1; then
-      log_ok "MeeTwo Backend läuft erfolgreich auf Port ${BACKEND_PORT}."
+      log_ok "MeeTwo läuft erfolgreich auf http://127.0.0.1:${BACKEND_PORT}."
       return
     fi
     sleep 1
@@ -511,17 +545,16 @@ EOF
 }
 
 # ==============================================================================
-# 7. Nginx Reverse Proxy & Certbot Let's Encrypt HTTPS
+# 7. Standalone Nginx & Certbot (NUR wenn KEIN Plesk vorhanden ist!)
 # ==============================================================================
 setup_nginx_and_certbot() {
-  if [[ "${INSTALL_NGINX}" != "yes" ]]; then
+  if [[ "${PLESK_DETECTED}" == "yes" || "${INSTALL_NGINX}" != "yes" ]]; then
     return
   fi
 
   log_section "7. Nginx Reverse Proxy & Certbot HTTPS einrichten"
   apt-get install -y nginx certbot python3-certbot-nginx
 
-  # Schritt A: HTTP-Serverblock für ACME-Challenge (Port 80 wird von Certbot benötigt)
   cat <<EOF > /etc/nginx/sites-available/meetwo
 server {
     listen 80;
@@ -538,8 +571,6 @@ server {
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_set_header Connection "";
-
-        # Echtzeit-SSE-Logs (/api/guilds/*/events)
         proxy_buffering off;
         proxy_cache off;
         proxy_read_timeout 86400s;
@@ -554,22 +585,19 @@ EOF
   systemctl reload nginx
 
   if [[ "${INSTALL_SSL}" == "yes" ]]; then
-    # Vor Certbot sicherstellen, dass Port 80/443 nicht durch UFW blockiert sind (falls UFW schon aktiv)
     if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
       ufw allow 80/tcp >/dev/null 2>&1 || true
       ufw allow 443/tcp >/dev/null 2>&1 || true
     fi
 
     if [[ "${HTTPS_MODE}" == "443" ]]; then
-      log_info "Fordere Let's Encrypt SSL-Zertifikat für ${NGINX_DOMAIN} (HTTPS Port 443 -> Backend Port ${BACKEND_PORT}) an..."
       if [[ -n "${SSL_EMAIL}" ]]; then
         certbot --nginx -d "${NGINX_DOMAIN}" --non-interactive --agree-tos -m "${SSL_EMAIL}" --redirect
       else
         certbot --nginx -d "${NGINX_DOMAIN}" --non-interactive --agree-tos --register-unsafely-without-email --redirect
       fi
-      log_ok "HTTPS (Port 443) mit automatischer Weiterleitung erfolgreich aktiviert!"
+      log_ok "HTTPS (Port 443 -> Backend ${BACKEND_PORT}) aktiv!"
     else
-      log_info "Fordere Let's Encrypt Zertifikat für ${NGINX_DOMAIN} an und konfiguriere HTTPS direkt auf Port ${TARGET_PORT}..."
       if [[ -n "${SSL_EMAIL}" ]]; then
         certbot certonly --nginx -d "${NGINX_DOMAIN}" --non-interactive --agree-tos -m "${SSL_EMAIL}"
       else
@@ -577,7 +605,6 @@ EOF
       fi
 
       cat <<EOF > /etc/nginx/sites-available/meetwo
-# Port 80 nur für automatische Certbot-Erneuerung & Weiterleitung auf HTTPS Port ${TARGET_PORT}
 server {
     listen 80;
     listen [::]:80;
@@ -586,13 +613,11 @@ server {
     location /.well-known/acme-challenge/ {
         root /var/www/html;
     }
-
     location / {
         return 301 https://\$host:${TARGET_PORT}\$request_uri;
     }
 }
 
-# MeeTwo HTTPS direkt auf Port ${TARGET_PORT}
 server {
     listen ${TARGET_PORT} ssl http2;
     listen [::]:${TARGET_PORT} ssl http2;
@@ -613,8 +638,6 @@ server {
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header Connection "";
-
-        # Echtzeit-SSE-Logs (/api/guilds/*/events)
         proxy_buffering off;
         proxy_cache off;
         proxy_read_timeout 86400s;
@@ -623,22 +646,17 @@ server {
 EOF
       nginx -t
       systemctl reload nginx
-      log_ok "HTTPS direkt auf Port ${TARGET_PORT} (https://${NGINX_DOMAIN}:${TARGET_PORT}) erfolgreich aktiviert!"
+      log_ok "HTTPS direkt auf Port ${TARGET_PORT} aktiv!"
     fi
 
-    # Automatische SSL-Verlängerung sicherstellen
     if systemctl list-unit-files | grep -q "^certbot.timer"; then
       systemctl enable --now certbot.timer
-      log_ok "Automatische Zertifikats-Verlängerung (certbot.timer) ist aktiv."
     fi
   fi
 }
 
-# ==============================================================================
-# 8. UFW Firewall
-# ==============================================================================
 setup_firewall() {
-  if [[ "${CONFIGURE_UFW}" != "yes" ]]; then
+  if [[ "${PLESK_DETECTED}" == "yes" || "${CONFIGURE_UFW}" != "yes" ]]; then
     return
   fi
 
@@ -661,23 +679,25 @@ setup_firewall() {
   log_ok "UFW Firewall aktiviert."
 }
 
-# ==============================================================================
-# Zusammenfassung
-# ==============================================================================
 print_summary() {
   log_section "Installation vollständig abgeschlossen!"
   echo -e "  ${BOLD}Betriebssystem :${NC} ${OS_PRETTY}"
+  echo -e "  ${BOLD}Plesk-Modus    :${NC} ${PLESK_DETECTED}"
   echo -e "  ${BOLD}Verzeichnis    :${NC} ${INSTALL_DIR}"
-  echo -e "  ${BOLD}Backend-Port   :${NC} ${BACKEND_PORT}"
+  echo -e "  ${BOLD}Backend-Port   :${NC} 127.0.0.1:${BACKEND_PORT}"
   echo -e "  ${BOLD}Dashboard URL  :${NC} ${GREEN}${APP_URL}${NC}"
   echo -e "  ${BOLD}OAuth Redirect :${NC} ${CYAN}${APP_URL}/auth/discord/callback${NC}"
   echo -e "  ${BOLD}Service-Status :${NC} systemctl status meetwo"
   echo -e "  ${BOLD}Live-Logs      :${NC} journalctl -u meetwo -f"
-  echo -e "  ${BOLD}SSL-Test       :${NC} certbot renew --dry-run"
-  echo -e "  ${BOLD}Konfiguration  :${NC} ${INSTALL_DIR}/.env (chmod 600)"
   echo ""
-  if [[ -z "${DISCORD_BOT_TOKEN}" ]]; then
-    log_warn "DISCORD_BOT_TOKEN wurde noch nicht gesetzt. Trage ihn in ${INSTALL_DIR}/.env ein und führe 'sudo systemctl restart meetwo' aus."
+
+  if [[ "${PLESK_DETECTED}" == "yes" ]]; then
+    echo -e "${YELLOW}${BOLD}=== WICHTIGE PLESK-SCHRITTE (2 Minuten) ===${NC}"
+    echo -e "1. Öffne in Plesk deine Domain ${BOLD}${NGINX_DOMAIN:-deinedomain.de}${NC} -> ${BOLD}SSL/TLS-Zertifikate${NC} -> Let's Encrypt installieren & HTTPS-Weiterleitung aktivieren."
+    echo -e "2. Öffne ${BOLD}Hosting & DNS -> Apache & nginx-Einstellungen -> Zusätzliche nginx-Anweisungen${NC} und füge den Inhalt aus ${BOLD}${INSTALL_DIR}/plesk-nginx.conf${NC} ein:"
+    echo ""
+    cat "${INSTALL_DIR}/plesk-nginx.conf"
+    echo ""
   fi
 }
 

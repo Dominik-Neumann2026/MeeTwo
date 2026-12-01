@@ -15,6 +15,18 @@ import {
   CheckCircle2,
   AlertCircle,
   ExternalLink,
+  ArrowLeft,
+  ShieldAlert,
+  Sparkles,
+  Trophy,
+  Sliders,
+  Bell,
+  Ticket,
+  Coins,
+  Music,
+  Wallet,
+  Bot,
+  Radio,
 } from 'lucide-react';
 import { auth, googleAuthProvider } from './lib/firebase';
 import { apiRequest, clearApiTokens, getApiTokens, setApiTokens } from './lib/api';
@@ -26,7 +38,8 @@ import {
   saveThemeId,
   THEME_IMAGES,
 } from './themes/themes';
-import { AuthGate } from './components/AuthGate';
+import { PlatformLanding } from './components/PlatformLanding';
+import { ServerSelectorView } from './components/ServerSelectorView';
 import { OverviewAndModules, type ModuleSubTab } from './components/OverviewAndModules';
 import { CommandsAndConsole } from './components/CommandsAndConsole';
 import { ServerGeneratorView } from './components/ServerGeneratorView';
@@ -53,6 +66,14 @@ type NavSection =
   | 'directory'
   | 'themes';
 
+interface SidebarEntry {
+  key: string;
+  label: string;
+  nav: NavSection;
+  subTab?: ModuleSubTab;
+  icon: React.ComponentType<{ className?: string }>;
+}
+
 export default function App() {
   const [themeId, setThemeId] = useState<string>(() => getStoredThemeId());
   const activeTheme = getThemeById(themeId);
@@ -60,22 +81,9 @@ export default function App() {
 
   const [uiLang, setUiLang] = useState<LangCode>('de');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [publicBotInviteUrl, setPublicBotInviteUrl] = useState<string | null>(null);
 
   const ui = getUiStrings(uiLang);
-
-  const navItems: Array<{
-    id: NavSection;
-    label: string;
-    icon: React.ComponentType<{ className?: string }>;
-  }> = [
-    { id: 'modules', label: ui.navModules, icon: LayoutGrid },
-    { id: 'commands', label: ui.navCommands, icon: Terminal },
-    { id: 'generator', label: ui.navGenerator, icon: Wand2 },
-    { id: 'security', label: ui.navSecurity, icon: ShieldCheck },
-    { id: 'logs', label: ui.navLogs, icon: ScrollText },
-    { id: 'directory', label: ui.navPublicDirectory, icon: Globe },
-    { id: 'themes', label: '15 Themes', icon: Palette },
-  ];
 
   // Auth state
   const [authInitialized, setAuthInitialized] = useState(false);
@@ -84,7 +92,8 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthUserProfile | null>(null);
   const [pendingTwoFactorUser, setPendingTwoFactorUser] = useState<AuthUserProfile | null>(null);
 
-  // App workspace state
+  // App workspace state (showServerPicker = true shows iconic "Select a Server" grid first!)
+  const [showServerPicker, setShowServerPicker] = useState(true);
   const [activeNav, setActiveNav] = useState<NavSection>('modules');
   const [moduleSubTab, setModuleSubTab] = useState<ModuleSubTab>('overview');
   const [guildsList, setGuildsList] = useState<GuildRecord[]>([]);
@@ -104,6 +113,55 @@ export default function App() {
 
   const toastTimerRef = useRef<number | null>(null);
 
+  const sidebarGroups: Array<{ group: string; items: SidebarEntry[] }> = [
+    {
+      group: 'Dashboard',
+      items: [
+        { key: 'overview', label: 'Plugin-Übersicht', nav: 'modules', subTab: 'overview', icon: LayoutGrid },
+        { key: 'commands', label: ui.navCommands, nav: 'commands', icon: Terminal },
+        { key: 'directory', label: ui.navPublicDirectory, nav: 'directory', icon: Globe },
+      ],
+    },
+    {
+      group: 'Essentials',
+      items: [
+        { key: 'welcome', label: ui.subWelcome, nav: 'modules', subTab: 'welcome', icon: Sparkles },
+        { key: 'reactionRoles', label: ui.subReactionRoles, nav: 'modules', subTab: 'reactionRoles', icon: Sliders },
+        { key: 'automod', label: ui.subAutomod, nav: 'modules', subTab: 'automod', icon: ShieldAlert },
+      ],
+    },
+    {
+      group: 'Engagement',
+      items: [
+        { key: 'leveling', label: ui.subLeveling, nav: 'modules', subTab: 'leveling', icon: Trophy },
+        { key: 'economy', label: ui.subEconomy, nav: 'modules', subTab: 'economy', icon: Coins },
+        { key: 'music', label: ui.subMusic, nav: 'modules', subTab: 'music', icon: Music },
+      ],
+    },
+    {
+      group: 'Server-Verwaltung',
+      items: [
+        { key: 'generator', label: ui.navGenerator, nav: 'generator', icon: Wand2 },
+        { key: 'ticketing', label: ui.subTicketing, nav: 'modules', subTab: 'ticketing', icon: Ticket },
+        { key: 'personalizer', label: ui.subPersonalizer, nav: 'modules', subTab: 'personalizer', icon: Bot },
+        { key: 'utilities', label: ui.subUtilities, nav: 'modules', subTab: 'utilities', icon: Radio },
+        { key: 'security', label: ui.navSecurity, nav: 'security', icon: ShieldCheck },
+        { key: 'logs', label: ui.navLogs, nav: 'logs', icon: ScrollText },
+      ],
+    },
+    {
+      group: 'Social & Web3',
+      items: [
+        { key: 'socialAlerts', label: ui.subSocialAlerts, nav: 'modules', subTab: 'socialAlerts', icon: Bell },
+        { key: 'web3', label: ui.subWeb3, nav: 'modules', subTab: 'web3', icon: Wallet },
+      ],
+    },
+    {
+      group: 'Design',
+      items: [{ key: 'themes', label: '15 Themes', nav: 'themes', icon: Palette }],
+    },
+  ];
+
   const notify = useCallback((text: string, kind: 'ok' | 'err' = 'ok') => {
     setToast({ text, kind });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -121,10 +179,20 @@ export default function App() {
     [notify]
   );
 
-  // Apply CSS variables & dark/light class whenever activeTheme changes
   useEffect(() => {
     applyThemeToDocument(activeTheme);
   }, [activeTheme]);
+
+  // Fetch public health/botInviteUrl for landing page CTA
+  useEffect(() => {
+    apiRequest<{ ok: boolean; runtime?: { botInviteUrl?: string | null } }>('/api/health')
+      .then((res) => {
+        if (res.runtime?.botInviteUrl) {
+          setPublicBotInviteUrl(res.runtime.botInviteUrl);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   const loadGuildSnapshot = useCallback(async (guildId: number) => {
     const data = await apiRequest<GuildSnapshotResponse>(`/api/guilds/${guildId}/snapshot`);
@@ -132,7 +200,7 @@ export default function App() {
   }, []);
 
   const loadWorkspace = useCallback(
-    async (preferredGuildId?: number) => {
+    async (preferredGuildId?: number, openDashboardImmediately = false) => {
       setLoadingWorkspace(true);
       try {
         const res = await apiRequest<{ guilds: GuildRecord[] }>('/api/guilds');
@@ -144,6 +212,9 @@ export default function App() {
         setSelectedGuildId(targetId);
         if (targetId) {
           await loadGuildSnapshot(targetId);
+        }
+        if (openDashboardImmediately) {
+          setShowServerPicker(false);
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Workspace konnte nicht geladen werden.';
@@ -194,7 +265,7 @@ export default function App() {
     return () => unsubscribe();
   }, [hydrateAuthenticatedSession]);
 
-  // Discord OAuth2 Popup postMessage listener
+  // Discord OAuth2 Popup listener
   useEffect(() => {
     const handleMessage = async (event: MessageEvent) => {
       const origin = event.origin;
@@ -223,9 +294,7 @@ export default function App() {
     const params = new URLSearchParams({ token });
     if (totpToken) params.set('totp', totpToken);
 
-    const es = new EventSource(
-      `/api/guilds/${selectedGuildId}/events?${params.toString()}`
-    );
+    const es = new EventSource(`/api/guilds/${selectedGuildId}/events?${params.toString()}`);
 
     es.onopen = () => setLiveConnected(true);
     es.onerror = () => setLiveConnected(false);
@@ -312,10 +381,14 @@ export default function App() {
     setSnapshot(null);
     setGuildsList([]);
     setSelectedGuildId(null);
+    setShowServerPicker(true);
   };
 
   const handleSelectGuild = async (guildId: number) => {
     setSelectedGuildId(guildId);
+    setShowServerPicker(false);
+    setActiveNav('modules');
+    setModuleSubTab('overview');
     setLoadingWorkspace(true);
     try {
       await loadGuildSnapshot(guildId);
@@ -340,8 +413,8 @@ export default function App() {
       setNewServerName('');
       setNewServerDiscordId('');
       setShowNewServerModal(false);
-      await loadWorkspace(res.guild.id);
-      notify(`Server "${res.guild.name}" (${newServerLanguage.toUpperCase()}) created.`);
+      await loadWorkspace(res.guild.id, true);
+      notify(`Server "${res.guild.name}" (${newServerLanguage.toUpperCase()}) erstellt.`);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Error creating server.', 'err');
     } finally {
@@ -386,22 +459,113 @@ export default function App() {
     }
   };
 
+  const handleSidebarClick = (item: SidebarEntry) => {
+    setActiveNav(item.nav);
+    if (item.subTab) {
+      setModuleSubTab(item.subTab);
+    }
+    setMobileMenuOpen(false);
+  };
+
+  const isSidebarItemActive = (item: SidebarEntry): boolean => {
+    if (item.nav !== activeNav) return false;
+    if (item.nav === 'modules' && item.subTab) {
+      return moduleSubTab === item.subTab;
+    }
+    return true;
+  };
+
+  const newServerModalEl = showNewServerModal && (
+    <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+      <form onSubmit={handleCreateGuild} className="w-full max-w-md t-surface p-6 space-y-4">
+        <div className="flex items-center justify-between">
+          <h3 className="font-display text-base font-semibold">Discord-Server verbinden</h3>
+          <button
+            type="button"
+            onClick={() => setShowNewServerModal(false)}
+            className="t-muted hover:text-[var(--t-text)] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div>
+          <label className="block text-xs font-medium t-muted mb-1">Server Name</label>
+          <input
+            type="text"
+            required
+            value={newServerName}
+            onChange={(e) => setNewServerName(e.target.value)}
+            placeholder="Server Name"
+            className="w-full px-3 py-2 text-sm t-input"
+          />
+        </div>
+        <div className="grid sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-medium t-muted mb-1">{ui.botLanguage}</label>
+            <select
+              value={newServerLanguage}
+              onChange={(e) => setNewServerLanguage(e.target.value as LangCode)}
+              className="w-full px-3 py-2 text-sm t-input"
+            >
+              {LANGUAGES.map((l) => (
+                <option key={l.code} value={l.code}>
+                  {l.native} ({l.code.toUpperCase()})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium t-muted mb-1">
+              Discord Guild ID (optional)
+            </label>
+            <input
+              type="text"
+              value={newServerDiscordId}
+              onChange={(e) => setNewServerDiscordId(e.target.value)}
+              placeholder="18-digit Guild ID"
+              className="w-full px-3 py-2 text-sm font-mono t-input"
+            />
+          </div>
+        </div>
+        <div className="flex justify-end gap-2 pt-2">
+          <button
+            type="button"
+            onClick={() => setShowNewServerModal(false)}
+            style={{ borderRadius: activeTheme.radiusSm }}
+            className="px-4 py-2 text-xs border border-[var(--t-border)] cursor-pointer"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={saving}
+            className="px-4 py-2 text-xs font-semibold t-accent-btn cursor-pointer"
+          >
+            {saving ? ui.saving : 'Server erstellen'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+
   if (!authInitialized) {
     return (
       <div className="min-h-screen t-canvas flex items-center justify-center">
-        <p className="text-xs font-mono t-muted">Initializing MeeTwo…</p>
+        <p className="text-xs font-mono t-muted">MeeTwo wird geladen…</p>
       </div>
     );
   }
 
+  // Stage 1: Public 1:1 Discord Bot Platform Landing Page
   if (!currentUser) {
     return (
-      <AuthGate
+      <PlatformLanding
         ui={ui}
         uiLang={uiLang}
         onChangeLang={setUiLang}
         activeTheme={activeTheme}
         onSelectTheme={handleSelectTheme}
+        botInviteUrl={publicBotInviteUrl}
         onGoogleLogin={handleGoogleLogin}
         onDiscordLogin={handleDiscordLogin}
         authError={authError}
@@ -413,52 +577,103 @@ export default function App() {
     );
   }
 
-  const sectionTitle = navItems.find((item) => item.id === activeNav)?.label ?? 'Dashboard';
+  // Stage 2: Iconic Discord Bot "Select a Server" Grid
+  if (showServerPicker) {
+    return (
+      <>
+        <ServerSelectorView
+          ui={ui}
+          uiLang={uiLang}
+          onChangeLang={setUiLang}
+          activeTheme={activeTheme}
+          onOpenThemeStudio={() => setShowThemeModal(true)}
+          currentUser={currentUser}
+          guilds={guildsList}
+          botInviteUrl={snapshot?.runtime.botInviteUrl ?? publicBotInviteUrl}
+          onSelectGuild={handleSelectGuild}
+          onOpenNewServer={() => {
+            setNewServerLanguage(uiLang);
+            setShowNewServerModal(true);
+          }}
+          onOpenPublicDirectory={() => {
+            setShowServerPicker(false);
+            setActiveNav('directory');
+          }}
+          onSignOut={handleSignOut}
+        />
+        {showThemeModal && (
+          <ThemeStudioView
+            activeTheme={activeTheme}
+            onSelectTheme={handleSelectTheme}
+            isModal
+            onClose={() => setShowThemeModal(false)}
+          />
+        )}
+        {newServerModalEl}
+      </>
+    );
+  }
 
+  const allEntries = sidebarGroups.flatMap((g) => g.items);
+  const currentTitle =
+    allEntries.find((item) => isSidebarItemActive(item))?.label ?? 'Plugin-Übersicht';
+
+  // Stage 3: Full 1:1 Discord Bot Plugin Dashboard
   return (
     <div className="min-h-screen t-canvas flex">
-      {/* Left Sidebar (Desktop) */}
-      <aside className="hidden lg:flex w-64 shrink-0 flex-col justify-between t-sidebar border-r p-5">
-        <div className="space-y-6">
-          {/* Brand Wordmark */}
-          <div className="flex items-center gap-3 px-1">
-            {!brandImgErr ? (
-              <img
-                src={THEME_IMAGES.mascot}
-                alt="MeeTwo Emblem"
-                referrerPolicy="no-referrer"
-                onError={() => setBrandImgErr(true)}
-                className="w-8 h-8 object-cover border border-[var(--t-border)] shrink-0"
-                style={{ borderRadius: activeTheme.radiusSm }}
-              />
-            ) : (
-              <div
-                className="w-8 h-8 font-display text-xs font-bold flex items-center justify-center shrink-0"
-                style={{
-                  backgroundColor: activeTheme.colors.accent,
-                  color: activeTheme.colors.accentFg,
-                  borderRadius: activeTheme.radiusSm,
-                }}
-              >
-                M2
-              </div>
-            )}
-            <span className="font-display text-base font-bold tracking-tight whitespace-nowrap">
-              MeeTwo
-            </span>
+      {/* Left Categorized Discord Bot Sidebar (Desktop) */}
+      <aside className="hidden lg:flex w-64 shrink-0 flex-col justify-between t-sidebar border-r p-4 overflow-y-auto max-h-screen sticky top-0">
+        <div className="space-y-5">
+          {/* Brand + Back to All Servers */}
+          <div className="flex items-center justify-between gap-2 px-1">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {!brandImgErr ? (
+                <img
+                  src={THEME_IMAGES.mascot}
+                  alt="MeeTwo"
+                  referrerPolicy="no-referrer"
+                  onError={() => setBrandImgErr(true)}
+                  className="w-8 h-8 object-cover border border-[var(--t-border)] shrink-0"
+                  style={{ borderRadius: activeTheme.radiusSm }}
+                />
+              ) : (
+                <div
+                  className="w-8 h-8 font-display text-xs font-bold flex items-center justify-center shrink-0"
+                  style={{
+                    backgroundColor: activeTheme.colors.accent,
+                    color: activeTheme.colors.accentFg,
+                    borderRadius: activeTheme.radiusSm,
+                  }}
+                >
+                  M2
+                </div>
+              )}
+              <span className="font-display text-base font-bold tracking-tight whitespace-nowrap">
+                MeeTwo
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowServerPicker(true)}
+              title="Alle Server anzeigen"
+              className="text-xs t-muted hover:text-[var(--t-text)] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Server</span>
+            </button>
           </div>
 
-          {/* Multi-Tenant Guild Switcher */}
+          {/* Guild Switcher */}
           <div className="space-y-2">
             <div className="flex items-center justify-between px-1">
-              <span className="text-xs font-medium t-muted">{ui.discordServers}</span>
+              <span className="text-[11px] font-medium t-muted">{ui.discordServers}</span>
               <button
                 type="button"
                 onClick={() => {
                   setNewServerLanguage(uiLang);
                   setShowNewServerModal(true);
                 }}
-                className="text-xs font-medium text-[var(--t-accent)] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                className="text-[11px] font-medium text-[var(--t-accent)] hover:underline inline-flex items-center gap-1 cursor-pointer"
               >
                 <Plus className="w-3 h-3" />
                 <span>{ui.newServer}</span>
@@ -467,7 +682,7 @@ export default function App() {
             <select
               value={selectedGuildId ?? ''}
               onChange={(e) => handleSelectGuild(Number(e.target.value))}
-              className="w-full px-3 py-2 text-xs font-medium t-input"
+              className="w-full px-2.5 py-2 text-xs font-medium t-input"
             >
               {guildsList.map((g) => (
                 <option key={g.id} value={g.id}>
@@ -502,33 +717,38 @@ export default function App() {
             )}
           </div>
 
-          {/* Primary Navigation */}
-          <nav className="space-y-1">
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              const active = activeNav === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveNav(item.id)}
-                  style={{ borderRadius: activeTheme.radiusSm }}
-                  className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                    active
-                      ? 'bg-[var(--t-accent)] text-[var(--t-accent-fg)]'
-                      : 't-muted hover:bg-[var(--t-surface-alt)] hover:text-[var(--t-text)]'
-                  }`}
-                >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{item.label}</span>
-                </button>
-              );
-            })}
+          {/* Categorized Plugin Navigation (1:1 Discord Bot Platform Structure) */}
+          <nav className="space-y-4">
+            {sidebarGroups.map((group) => (
+              <div key={group.group} className="space-y-1">
+                <p className="px-2 text-[11px] font-semibold t-muted">{group.group}</p>
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = isSidebarItemActive(item);
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => handleSidebarClick(item)}
+                      style={{ borderRadius: activeTheme.radiusSm }}
+                      className={`w-full flex items-center gap-2.5 px-2.5 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        active
+                          ? 'bg-[var(--t-accent)] text-[var(--t-accent-fg)]'
+                          : 't-muted hover:bg-[var(--t-surface-alt)] hover:text-[var(--t-text)]'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
           </nav>
         </div>
 
         {/* Account Footer */}
-        <div className="pt-4 border-t border-[var(--t-border)] space-y-3">
+        <div className="pt-4 mt-4 border-t border-[var(--t-border)] space-y-2.5">
           <div className="px-1">
             <p className="text-xs font-semibold truncate">{currentUser.displayName}</p>
             <p className="text-[11px] t-muted truncate">
@@ -540,7 +760,7 @@ export default function App() {
             type="button"
             onClick={handleSignOut}
             style={{ borderRadius: activeTheme.radiusSm }}
-            className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium t-muted hover:text-[var(--t-text)] hover:bg-[var(--t-surface-alt)] transition-colors cursor-pointer"
+            className="w-full flex items-center gap-2 px-2.5 py-2 text-xs font-medium t-muted hover:text-[var(--t-text)] hover:bg-[var(--t-surface-alt)] transition-colors cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>{ui.signOut}</span>
@@ -551,11 +771,8 @@ export default function App() {
       {/* Mobile Navigation Drawer */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div
-            className="fixed inset-0 bg-black/60"
-            onClick={() => setMobileMenuOpen(false)}
-          />
-          <div className="relative w-72 max-w-[85vw] t-sidebar p-5 flex flex-col justify-between h-full border-r">
+          <div className="fixed inset-0 bg-black/60" onClick={() => setMobileMenuOpen(false)} />
+          <div className="relative w-72 max-w-[85vw] t-sidebar p-5 flex flex-col justify-between h-full border-r overflow-y-auto">
             <div className="space-y-5">
               <div className="flex items-center justify-between">
                 <span className="font-display text-base font-bold">MeeTwo</span>
@@ -567,51 +784,51 @@ export default function App() {
                   <X className="w-5 h-5" />
                 </button>
               </div>
-              <select
-                value={selectedGuildId ?? ''}
-                onChange={(e) => {
-                  void handleSelectGuild(Number(e.target.value));
+              <button
+                type="button"
+                onClick={() => {
                   setMobileMenuOpen(false);
+                  setShowServerPicker(true);
                 }}
-                className="w-full px-3 py-2 text-xs t-input"
+                style={{ borderRadius: activeTheme.radiusSm }}
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium border border-[var(--t-border)] cursor-pointer"
               >
-                {guildsList.map((g) => (
-                  <option key={g.id} value={g.id}>
-                    {g.name} ({g.language.toUpperCase()})
-                  </option>
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Alle Server anzeigen</span>
+              </button>
+              <nav className="space-y-4">
+                {sidebarGroups.map((group) => (
+                  <div key={group.group} className="space-y-1">
+                    <p className="px-2 text-[11px] font-semibold t-muted">{group.group}</p>
+                    {group.items.map((item) => {
+                      const Icon = item.icon;
+                      const active = isSidebarItemActive(item);
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          onClick={() => handleSidebarClick(item)}
+                          style={{ borderRadius: activeTheme.radiusSm }}
+                          className={`w-full flex items-center gap-2.5 px-2.5 py-2 text-xs font-medium cursor-pointer ${
+                            active
+                              ? 'bg-[var(--t-accent)] text-[var(--t-accent-fg)]'
+                              : 't-muted'
+                          }`}
+                        >
+                          <Icon className="w-3.5 h-3.5 shrink-0" />
+                          <span>{item.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 ))}
-              </select>
-              <nav className="space-y-1">
-                {navItems.map((item) => {
-                  const Icon = item.icon;
-                  const active = activeNav === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => {
-                        setActiveNav(item.id);
-                        setMobileMenuOpen(false);
-                      }}
-                      style={{ borderRadius: activeTheme.radiusSm }}
-                      className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium cursor-pointer ${
-                        active
-                          ? 'bg-[var(--t-accent)] text-[var(--t-accent-fg)]'
-                          : 't-muted'
-                      }`}
-                    >
-                      <Icon className="w-4 h-4 shrink-0" />
-                      <span>{item.label}</span>
-                    </button>
-                  );
-                })}
               </nav>
             </div>
             <button
               type="button"
               onClick={handleSignOut}
               style={{ borderRadius: activeTheme.radiusSm }}
-              className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium border border-[var(--t-border)] cursor-pointer"
+              className="w-full mt-4 flex items-center gap-2 px-3 py-2 text-xs font-medium border border-[var(--t-border)] cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span>{ui.signOut}</span>
@@ -634,11 +851,15 @@ export default function App() {
               <Menu className="w-4 h-4" />
             </button>
             <div className="flex items-center gap-2 text-sm min-w-0">
-              <span className="t-muted truncate max-w-[140px] sm:max-w-xs">
-                {snapshot?.guild.name || 'Workspace'}
-              </span>
+              <button
+                type="button"
+                onClick={() => setShowServerPicker(true)}
+                className="t-muted hover:text-[var(--t-text)] truncate max-w-[140px] sm:max-w-xs cursor-pointer"
+              >
+                {snapshot?.guild.name || 'Server'}
+              </button>
               <span className="t-muted" aria-hidden="true">/</span>
-              <span className="font-display font-semibold truncate">{sectionTitle}</span>
+              <span className="font-display font-semibold truncate">{currentTitle}</span>
             </div>
           </div>
 
@@ -699,10 +920,7 @@ export default function App() {
         {/* Active View Content */}
         <main className="flex-1 p-4 lg:p-8 max-w-[1320px] w-full mx-auto">
           {activeNav === 'themes' ? (
-            <ThemeStudioView
-              activeTheme={activeTheme}
-              onSelectTheme={handleSelectTheme}
-            />
+            <ThemeStudioView activeTheme={activeTheme} onSelectTheme={handleSelectTheme} />
           ) : activeNav === 'directory' ? (
             <PublicDirectoryView ui={ui} uiLang={uiLang} />
           ) : loadingWorkspace || !snapshot ? (
@@ -792,7 +1010,7 @@ export default function App() {
                       method: 'POST',
                       body: JSON.stringify(payload),
                     });
-                    await loadWorkspace(snapshot.guild.id);
+                    await loadWorkspace(snapshot.guild.id, true);
                     notify('Server blueprint generated successfully.');
                     return res.discordSync;
                   }}
@@ -897,81 +1115,7 @@ export default function App() {
         />
       )}
 
-      {/* Create New Server Modal */}
-      {showNewServerModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
-          <form onSubmit={handleCreateGuild} className="w-full max-w-md t-surface p-6 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-base font-semibold">Connect New Discord Server</h3>
-              <button
-                type="button"
-                onClick={() => setShowNewServerModal(false)}
-                className="t-muted hover:text-[var(--t-text)] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div>
-              <label className="block text-xs font-medium t-muted mb-1">Server Name</label>
-              <input
-                type="text"
-                required
-                value={newServerName}
-                onChange={(e) => setNewServerName(e.target.value)}
-                placeholder="Server Name"
-                className="w-full px-3 py-2 text-sm t-input"
-              />
-            </div>
-            <div className="grid sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium t-muted mb-1">
-                  {ui.botLanguage}
-                </label>
-                <select
-                  value={newServerLanguage}
-                  onChange={(e) => setNewServerLanguage(e.target.value as LangCode)}
-                  className="w-full px-3 py-2 text-sm t-input"
-                >
-                  {LANGUAGES.map((l) => (
-                    <option key={l.code} value={l.code}>
-                      {l.native} ({l.code.toUpperCase()})
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium t-muted mb-1">
-                  Discord Guild ID (optional)
-                </label>
-                <input
-                  type="text"
-                  value={newServerDiscordId}
-                  onChange={(e) => setNewServerDiscordId(e.target.value)}
-                  placeholder="18-digit Guild ID"
-                  className="w-full px-3 py-2 text-sm font-mono t-input"
-                />
-              </div>
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setShowNewServerModal(false)}
-                style={{ borderRadius: activeTheme.radiusSm }}
-                className="px-4 py-2 text-xs border border-[var(--t-border)] cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="px-4 py-2 text-xs font-semibold t-accent-btn cursor-pointer"
-              >
-                {saving ? ui.saving : 'Create Server'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      {newServerModalEl}
     </div>
   );
 }
