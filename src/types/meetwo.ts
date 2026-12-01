@@ -23,8 +23,28 @@ export interface RuntimeStatus {
   connectedGuildCount: number;
   discordOAuthConfigured: boolean;
   botInviteUrl: string | null;
-  shardingReady: boolean;
+  botPermissionsBitfield: string;
+  shardingActive: boolean;
+  shardCount: number;
+  shardIds: number[];
   supportedLanguages: number;
+  registeredPlugins: number;
+}
+
+export interface PluginDescriptor {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  icon: string;
+  configVersion: number;
+  requiredBotPermissions: string[];
+}
+
+export interface DiscordLiveResources {
+  connected: boolean;
+  roles: Array<{ id: string; name: string; color: string; position: number; managed?: boolean }>;
+  channels: Array<{ id: string; name: string; type: string; categoryName: string | null }>;
 }
 
 export interface GuildRecord {
@@ -124,6 +144,18 @@ export interface LeaderboardMemberRecord {
   invites: number;
   roleName: string;
   updatedAt: string;
+}
+
+export interface MemberWarningRecord {
+  id: number;
+  guildId: number;
+  discordUserId: string;
+  username: string;
+  moderatorId: string;
+  moderatorName: string;
+  reason: string;
+  active: boolean;
+  createdAt: string;
 }
 
 export interface PermissionMeta {

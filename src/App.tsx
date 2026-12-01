@@ -16,17 +16,9 @@ import {
   AlertCircle,
   ExternalLink,
   ArrowLeft,
-  ShieldAlert,
-  Sparkles,
-  Trophy,
+  Settings,
   Sliders,
-  Bell,
-  Ticket,
-  Coins,
-  Music,
-  Wallet,
   Bot,
-  Radio,
 } from 'lucide-react';
 import { auth, googleAuthProvider } from './lib/firebase';
 import { apiRequest, clearApiTokens, getApiTokens, setApiTokens } from './lib/api';
@@ -40,7 +32,7 @@ import {
 } from './themes/themes';
 import { PlatformLanding } from './components/PlatformLanding';
 import { ServerSelectorView } from './components/ServerSelectorView';
-import { OverviewAndModules, type ModuleSubTab } from './components/OverviewAndModules';
+import { PluginWorkspace, type PluginTabId } from './components/plugins/PluginWorkspace';
 import { CommandsAndConsole } from './components/CommandsAndConsole';
 import { ServerGeneratorView } from './components/ServerGeneratorView';
 import { RbacAndSecurityView } from './components/RbacAndSecurityView';
@@ -50,11 +42,12 @@ import { ThemeStudioView } from './components/ThemeStudioView';
 import type {
   AuditLogRecord,
   AuthUserProfile,
+  DiscordLiveResources,
   GuildCommandRecord,
-  GuildModulesConfig,
   GuildRecord,
   GuildRoleRecord,
   GuildSnapshotResponse,
+  MemberWarningRecord,
 } from './types/meetwo';
 
 type NavSection =
@@ -70,7 +63,7 @@ interface SidebarEntry {
   key: string;
   label: string;
   nav: NavSection;
-  subTab?: ModuleSubTab;
+  subTab?: PluginTabId;
   icon: React.ComponentType<{ className?: string }>;
 }
 
@@ -95,10 +88,12 @@ export default function App() {
   // App workspace state (showServerPicker = true shows iconic "Select a Server" grid first!)
   const [showServerPicker, setShowServerPicker] = useState(true);
   const [activeNav, setActiveNav] = useState<NavSection>('modules');
-  const [moduleSubTab, setModuleSubTab] = useState<ModuleSubTab>('overview');
+  const [moduleSubTab, setModuleSubTab] = useState<PluginTabId>('overview');
   const [guildsList, setGuildsList] = useState<GuildRecord[]>([]);
   const [selectedGuildId, setSelectedGuildId] = useState<number | null>(null);
   const [snapshot, setSnapshot] = useState<GuildSnapshotResponse | null>(null);
+  const [discordResources, setDiscordResources] = useState<DiscordLiveResources | null>(null);
+  const [warnings, setWarnings] = useState<MemberWarningRecord[]>([]);
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -115,49 +110,26 @@ export default function App() {
 
   const sidebarGroups: Array<{ group: string; items: SidebarEntry[] }> = [
     {
-      group: 'Dashboard',
+      group: 'Server-Dashboard',
       items: [
-        { key: 'overview', label: 'Plugin-Übersicht', nav: 'modules', subTab: 'overview', icon: LayoutGrid },
+        { key: 'overview', label: 'Übersicht', nav: 'modules', subTab: 'overview', icon: LayoutGrid },
+        { key: 'plugins', label: 'Plugins (15)', nav: 'modules', subTab: 'automod', icon: Sliders },
+        { key: 'directory', label: 'Rangliste', nav: 'directory', icon: Globe },
         { key: 'commands', label: ui.navCommands, nav: 'commands', icon: Terminal },
-        { key: 'directory', label: ui.navPublicDirectory, nav: 'directory', icon: Globe },
       ],
     },
     {
-      group: 'Essentials',
+      group: 'Verwaltung & Einstellungen',
       items: [
-        { key: 'welcome', label: ui.subWelcome, nav: 'modules', subTab: 'welcome', icon: Sparkles },
-        { key: 'reactionRoles', label: ui.subReactionRoles, nav: 'modules', subTab: 'reactionRoles', icon: Sliders },
-        { key: 'automod', label: ui.subAutomod, nav: 'modules', subTab: 'automod', icon: ShieldAlert },
-      ],
-    },
-    {
-      group: 'Engagement',
-      items: [
-        { key: 'leveling', label: ui.subLeveling, nav: 'modules', subTab: 'leveling', icon: Trophy },
-        { key: 'economy', label: ui.subEconomy, nav: 'modules', subTab: 'economy', icon: Coins },
-        { key: 'music', label: ui.subMusic, nav: 'modules', subTab: 'music', icon: Music },
-      ],
-    },
-    {
-      group: 'Server-Verwaltung',
-      items: [
+        { key: 'settings', label: 'Servereinstellungen', nav: 'modules', subTab: 'settings', icon: Settings },
+        { key: 'personalizer', label: 'Bot-Einstellungen', nav: 'modules', subTab: 'personalizer', icon: Bot },
+        { key: 'logs', label: 'Aktivitätsprotokoll', nav: 'logs', icon: ScrollText },
         { key: 'generator', label: ui.navGenerator, nav: 'generator', icon: Wand2 },
-        { key: 'ticketing', label: ui.subTicketing, nav: 'modules', subTab: 'ticketing', icon: Ticket },
-        { key: 'personalizer', label: ui.subPersonalizer, nav: 'modules', subTab: 'personalizer', icon: Bot },
-        { key: 'utilities', label: ui.subUtilities, nav: 'modules', subTab: 'utilities', icon: Radio },
         { key: 'security', label: ui.navSecurity, nav: 'security', icon: ShieldCheck },
-        { key: 'logs', label: ui.navLogs, nav: 'logs', icon: ScrollText },
       ],
     },
     {
-      group: 'Social & Web3',
-      items: [
-        { key: 'socialAlerts', label: ui.subSocialAlerts, nav: 'modules', subTab: 'socialAlerts', icon: Bell },
-        { key: 'web3', label: ui.subWeb3, nav: 'modules', subTab: 'web3', icon: Wallet },
-      ],
-    },
-    {
-      group: 'Design',
+      group: 'Erscheinungsbild',
       items: [{ key: 'themes', label: '15 Themes', nav: 'themes', icon: Palette }],
     },
   ];
@@ -195,8 +167,14 @@ export default function App() {
   }, []);
 
   const loadGuildSnapshot = useCallback(async (guildId: number) => {
-    const data = await apiRequest<GuildSnapshotResponse>(`/api/guilds/${guildId}/snapshot`);
+    const [data, resources, warnRes] = await Promise.all([
+      apiRequest<GuildSnapshotResponse>(`/api/guilds/${guildId}/snapshot`),
+      apiRequest<DiscordLiveResources>(`/api/guilds/${guildId}/discord-resources`).catch(() => null),
+      apiRequest<{ warnings: MemberWarningRecord[] }>(`/api/guilds/${guildId}/warnings`).catch(() => ({ warnings: [] })),
+    ]);
     setSnapshot(data);
+    if (resources) setDiscordResources(resources);
+    setWarnings(warnRes.warnings ?? []);
   }, []);
 
   const loadWorkspace = useCallback(
@@ -265,11 +243,10 @@ export default function App() {
     return () => unsubscribe();
   }, [hydrateAuthenticatedSession]);
 
-  // Discord OAuth2 Popup listener
+  // Discord OAuth2 Popup listener (strict exact-origin verification)
   useEffect(() => {
     const handleMessage = async (event: MessageEvent) => {
-      const origin = event.origin;
-      if (!origin.endsWith('.run.app') && !origin.includes('localhost')) {
+      if (event.origin !== window.location.origin) {
         return;
       }
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS' && typeof event.data?.token === 'string') {
@@ -422,13 +399,47 @@ export default function App() {
     }
   };
 
-  const handleSaveModules = async (
-    nextConfig: GuildModulesConfig,
-    auditNote: string,
-    guildPatch?: Partial<
+  const handleSavePluginConfig = async (pluginId: string, config: unknown) => {
+    if (!selectedGuildId) return { ok: false };
+    setSaving(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; note?: string }>(
+        `/api/guilds/${selectedGuildId}/plugins/${pluginId}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ config }),
+        }
+      );
+      await loadGuildSnapshot(selectedGuildId);
+      notify(res.note || `Plugin „${pluginId}“ gespeichert.`);
+      return res;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Speichern fehlgeschlagen.';
+      notify(msg, 'err');
+      throw err;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTestPluginAction = async (pluginId: string) => {
+    if (!selectedGuildId) {
+      return { ok: false, postedToDiscord: false, message: 'Kein Server ausgewählt.' };
+    }
+    const res = await apiRequest<{ ok: boolean; postedToDiscord: boolean; message: string }>(
+      `/api/guilds/${selectedGuildId}/plugins/${pluginId}/test`,
+      { method: 'POST' }
+    );
+    await loadGuildSnapshot(selectedGuildId);
+    notify(res.message, res.ok ? 'ok' : 'err');
+    return res;
+  };
+
+  const handleSaveGuildSettings = async (
+    patch: Partial<
       Pick<
         GuildRecord,
-        'prefix' | 'modLogChannel' | 'welcomeChannel' | 'name' | 'discordGuildId' | 'language' | 'isPublicLeaderboard'
+        'name' | 'discordGuildId' | 'prefix' | 'language' | 'modLogChannel' | 'welcomeChannel' | 'isPublicLeaderboard'
       >
     >
   ) => {
@@ -437,12 +448,13 @@ export default function App() {
     try {
       await apiRequest(`/api/guilds/${selectedGuildId}`, {
         method: 'PATCH',
-        body: JSON.stringify({ ...guildPatch, modulesConfig: nextConfig, auditNote }),
+        body: JSON.stringify({ ...patch, auditNote: 'Servereinstellungen aktualisiert.' }),
       });
       await loadGuildSnapshot(selectedGuildId);
-      notify(auditNote);
+      notify('Servereinstellungen gespeichert.');
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Save failed.', 'err');
+      notify(err instanceof Error ? err.message : 'Speichern fehlgeschlagen.', 'err');
+      throw err;
     } finally {
       setSaving(false);
     }
@@ -470,6 +482,9 @@ export default function App() {
   const isSidebarItemActive = (item: SidebarEntry): boolean => {
     if (item.nav !== activeNav) return false;
     if (item.nav === 'modules' && item.subTab) {
+      if (item.key === 'plugins') {
+        return !['overview', 'settings', 'personalizer'].includes(moduleSubTab);
+      }
       return moduleSubTab === item.subTab;
     }
     return true;
@@ -932,16 +947,28 @@ export default function App() {
           ) : (
             <>
               {activeNav === 'modules' && (
-                <OverviewAndModules
-                  ui={ui}
-                  activeTheme={activeTheme}
-                  onOpenThemeStudio={() => setActiveNav('themes')}
+                <PluginWorkspace
                   snapshot={snapshot}
-                  activeSubTab={moduleSubTab}
-                  onSelectSubTab={setModuleSubTab}
-                  onSaveModules={handleSaveModules}
-                  onTriggerAutomodTest={handleTriggerAutomodTest}
-                  onOpenCommandConsole={() => setActiveNav('commands')}
+                  activePluginTab={moduleSubTab}
+                  onSelectPluginTab={setModuleSubTab}
+                  discordResources={discordResources}
+                  warnings={warnings}
+                  onRefreshResources={async () => {
+                    if (!selectedGuildId) return;
+                    const res = await apiRequest<DiscordLiveResources>(
+                      `/api/guilds/${selectedGuildId}/discord-resources`
+                    );
+                    setDiscordResources(res);
+                    notify(
+                      res.connected
+                        ? `Live von Discord geladen (${res.channels.length} Kanäle, ${res.roles.length} Rollen).`
+                        : 'Lokale Server-Kanäle & Rollen aktualisiert.'
+                    );
+                  }}
+                  onSavePlugin={handleSavePluginConfig}
+                  onTestPlugin={handleTestPluginAction}
+                  onSaveGuildSettings={handleSaveGuildSettings}
+                  onOpenCommands={() => setActiveNav('commands')}
                   onOpenGenerator={() => setActiveNav('generator')}
                   saving={saving}
                 />

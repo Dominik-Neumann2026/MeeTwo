@@ -22,8 +22,9 @@ export interface AuthRequest extends Request {
 }
 
 export const requireAuth = async (req: AuthRequest, res: Response, next: NextFunction) => {
+  const isSseRoute = req.path.endsWith('/events');
   const authHeader = req.headers.authorization;
-  const queryToken = typeof req.query.token === 'string' ? req.query.token : null;
+  const queryToken = isSseRoute && typeof req.query.token === 'string' ? req.query.token : null;
   const rawToken =
     authHeader && authHeader.startsWith('Bearer ')
       ? authHeader.slice(7).trim()
@@ -73,7 +74,7 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
   }
 
   const totpHeader = req.headers['x-2fa-token'];
-  const totpQuery = typeof req.query.totp === 'string' ? req.query.totp : '';
+  const totpQuery = isSseRoute && typeof req.query.totp === 'string' ? req.query.totp : '';
   const totpToken = typeof totpHeader === 'string' && totpHeader ? totpHeader : totpQuery;
   const verifiedClaim = totpToken ? verifySignedToken(totpToken, 'totp_verified') : null;
   const totpVerified = Boolean(!dbUser.totpEnabled || (verifiedClaim && verifiedClaim.uid === dbUser.uid));

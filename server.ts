@@ -17,6 +17,7 @@ import {
   getUserByUid,
   listAuditLogs,
   listGuildMemberships,
+  listMemberWarnings,
   listPublicDirectoryServers,
   removeGuildMembership,
   replaceGuildStructureFromBlueprint,
@@ -25,8 +26,11 @@ import {
   updateGuildCommand,
   updateGuildRole,
   updateGuildSettings,
+  upsertGuildPluginConfig,
   upsertUser,
 } from './src/db/repository.ts';
+import { createPool } from './src/db/index.ts';
+import type { GuildModulesConfig } from './src/db/schema.ts';
 import {
   requireAuth,
   requireTwoFactorPassed,
@@ -37,12 +41,18 @@ import {
   SERVER_GENERATOR_TEMPLATES,
 } from './src/server/defaults.ts';
 import {
+  applyPersonalizationForGuild,
   executeCommandEngine,
+  fetchLiveDiscordResources,
   getBotRuntimeStatus,
   postModLogToDiscord,
   pushBlueprintToDiscord,
+  runPluginTestAction,
+  shutdownDiscordBot,
   startDiscordBotIfConfigured,
+  syncGuildCustomSlashCommands,
 } from './src/server/discordBot.ts';
+import { ensurePluginsRegistered, pluginRegistry } from './src/plugins/index.ts';
 import { signToken, verifySignedToken } from './src/server/session.ts';
 import {
   buildOtpAuthUri,
@@ -50,6 +60,8 @@ import {
   generateTotpSecret,
   verifyTotpCode,
 } from './src/server/totp.ts';
+
+ensurePluginsRegistered();
 
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
@@ -69,21 +81,59 @@ function hasGuildRole(role: string, minRole: 'viewer' | 'moderator' | 'admin' | 
   return (ROLE_WEIGHT[role] ?? 0) >= (ROLE_WEIGHT[minRole] ?? 0);
 }
 
+function parseId(raw: string | undefined): number | null {
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  const n = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+// Lightweight sliding-window rate limiter for mutating API & 2FA endpoints
+const rateBucket = new Map<string, number[]>();
+function createRateLimiter(maxRequests: number, windowMs: number): express.RequestHandler {
+  return (req, res, next) => {
+    const key = `${req.ip || 'unknown'}:${req.baseUrl}${req.path.split('/').slice(0, 4).join('/')}`;
+    const now = Date.now();
+    const list = (rateBucket.get(key) ?? []).filter((t) => now - t < windowMs);
+    if (list.length >= maxRequests) {
+      return res.status(429).json({ error: 'Zu viele Anfragen. Bitte warte kurz und versuche es erneut.' });
+    }
+    list.push(now);
+    rateBucket.set(key, list);
+    if (rateBucket.size > 10000) rateBucket.clear();
+    return next();
+  };
+}
+
+const mutationRateLimit = createRateLimiter(90, 60_000);
+const authRateLimit = createRateLimiter(25, 60_000);
+
 function getAppBaseUrl(): string {
   return (process.env.APP_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
+}
+
+function getAppOrigin(): string {
+  try {
+    return new URL(getAppBaseUrl()).origin;
+  } catch {
+    return `http://localhost:${PORT}`;
+  }
 }
 
 function getDiscordRedirectUri(): string {
   return `${getAppBaseUrl()}/auth/discord/callback`;
 }
 
-// Health & Public Global Directory / Leaderboards (for millions of communities & visitors)
+// Health, Plugin Catalog & Public Global Directory / Leaderboards
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'MeeTwo Global',
     runtime: getBotRuntimeStatus(),
   });
+});
+
+app.get('/api/plugins', (_req, res) => {
+  res.json({ plugins: pluginRegistry.getDescriptors() });
 });
 
 app.get('/api/public/servers', async (req, res) => {
@@ -276,6 +326,7 @@ const handleDiscordCallback = async (req: express.Request, res: express.Response
       token: sessionToken,
     }).replace(/</g, '\\u003c');
 
+    const targetOrigin = JSON.stringify(getAppOrigin());
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.send(`<!doctype html>
 <html>
@@ -285,7 +336,7 @@ const handleDiscordCallback = async (req: express.Request, res: express.Response
     </div>
     <script>
       if (window.opener) {
-        window.opener.postMessage(${payloadJson}, '*');
+        window.opener.postMessage(${payloadJson}, ${targetOrigin});
         window.close();
       } else {
         window.location.href = '/';
@@ -314,7 +365,7 @@ app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
   });
 });
 
-app.post('/api/2fa/setup', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/2fa/setup', authRateLimit, requireAuth, async (req: AuthRequest, res) => {
   try {
     const authUser = req.authUser!;
     const secret = generateTotpSecret();
@@ -329,7 +380,7 @@ app.post('/api/2fa/setup', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/2fa/enable', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/2fa/enable', authRateLimit, requireAuth, async (req: AuthRequest, res) => {
   try {
     const authUser = req.authUser!;
     const code = typeof req.body?.code === 'string' ? req.body.code : '';
@@ -365,7 +416,7 @@ app.post('/api/2fa/enable', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/2fa/verify', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/2fa/verify', authRateLimit, requireAuth, async (req: AuthRequest, res) => {
   try {
     const authUser = req.authUser!;
     const code = typeof req.body?.code === 'string' ? req.body.code : '';
@@ -386,7 +437,7 @@ app.post('/api/2fa/verify', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/2fa/disable', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/2fa/disable', authRateLimit, requireAuth, async (req: AuthRequest, res) => {
   try {
     const authUser = req.authUser!;
     const code = typeof req.body?.code === 'string' ? req.body.code : '';
@@ -544,11 +595,191 @@ app.patch('/api/guilds/:guildId', requireAuth, requireTwoFactorPassed, async (re
 });
 
 // ============================================================
+// UNIFIED PLUGIN CONFIG, TEST ACTIONS & LIVE DISCORD RESOURCES
+// ============================================================
+app.get(
+  '/api/guilds/:guildId/discord-resources',
+  requireAuth,
+  requireTwoFactorPassed,
+  async (req: AuthRequest, res) => {
+    try {
+      const guildId = parseId(req.params.guildId);
+      if (!guildId) return res.status(400).json({ error: 'Ungültige Server-ID.' });
+      const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
+      if (!access) return res.status(404).json({ error: 'Server nicht gefunden.' });
+
+      const resources = await fetchLiveDiscordResources(guildId);
+      return res.json(resources);
+    } catch (error) {
+      console.error('Failed to load Discord resources:', error);
+      return res.status(500).json({ error: 'Discord-Kanäle und Rollen konnten nicht geladen werden.' });
+    }
+  }
+);
+
+app.get(
+  '/api/guilds/:guildId/warnings',
+  requireAuth,
+  requireTwoFactorPassed,
+  async (req: AuthRequest, res) => {
+    try {
+      const guildId = parseId(req.params.guildId);
+      if (!guildId) return res.status(400).json({ error: 'Ungültige Server-ID.' });
+      const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
+      if (!access) return res.status(404).json({ error: 'Server nicht gefunden.' });
+
+      const warnings = await listMemberWarnings(guildId);
+      return res.json({ warnings });
+    } catch (error) {
+      console.error('Failed to list warnings:', error);
+      return res.status(500).json({ error: 'Verwarnungen konnten nicht geladen werden.' });
+    }
+  }
+);
+
+app.patch(
+  '/api/guilds/:guildId/plugins/:pluginId',
+  mutationRateLimit,
+  requireAuth,
+  requireTwoFactorPassed,
+  async (req: AuthRequest, res) => {
+    try {
+      const guildId = parseId(req.params.guildId);
+      if (!guildId) return res.status(400).json({ error: 'Ungültige Server-ID.' });
+      const pluginId = String(req.params.pluginId || '').trim();
+      const plugin = pluginRegistry.getById(pluginId);
+      if (!plugin) {
+        return res.status(404).json({ error: `Unbekanntes Plugin: ${pluginId}` });
+      }
+
+      const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
+      if (!access || !hasGuildRole(access.role, 'admin')) {
+        return res.status(403).json({ error: 'Admin-Berechtigung für diesen Server erforderlich.' });
+      }
+
+      const rawConfig = req.body?.config ?? req.body;
+      const validation = plugin.validateConfig(rawConfig);
+      if (!validation.ok) {
+        return res.status(400).json({
+          error: validation.errors?.join(' ') || 'Ungültige Plugin-Konfiguration.',
+          errors: validation.errors,
+        });
+      }
+
+      const currentModules: GuildModulesConfig = { ...access.guild.modulesConfig };
+      let nextModules: GuildModulesConfig = currentModules;
+
+      if (pluginId === 'automation') {
+        nextModules = {
+          ...currentModules,
+          automod: {
+            ...currentModules.automod,
+            automations: (validation.data as GuildModulesConfig['automod']['automations']) ?? [],
+          },
+        };
+      } else if (pluginId !== 'custom-commands' && pluginId in currentModules) {
+        nextModules = {
+          ...currentModules,
+          [pluginId]: validation.data,
+        } as GuildModulesConfig;
+      }
+
+      const enabled = plugin.isEnabled(nextModules);
+      await upsertGuildPluginConfig(
+        guildId,
+        pluginId,
+        enabled,
+        (validation.data ?? {}) as Record<string, unknown>,
+        plugin.configVersion
+      );
+
+      const updatedGuild = await updateGuildSettings(guildId, { modulesConfig: nextModules });
+
+      let extraNote = '';
+      if (pluginId === 'personalizer' && updatedGuild) {
+        const applied = await applyPersonalizationForGuild(updatedGuild.discordGuildId, guildId);
+        extraNote = ` (${applied.note})`;
+      }
+
+      await createAuditLogEntry({
+        guildId,
+        logType: 'config',
+        severity: 'info',
+        action: `PLUGIN_${pluginId.toUpperCase()}_UPDATED`,
+        actorName: req.authUser!.displayName,
+        channelName: updatedGuild?.modLogChannel || '#mod-logs',
+        details: `Plugin „${plugin.name}“ gespeichert (Aktiv: ${enabled ? 'Ja' : 'Nein'})${extraNote}`,
+        postedToDiscord: false,
+      });
+
+      return res.json({
+        ok: true,
+        pluginId,
+        enabled,
+        guild: updatedGuild,
+        note: extraNote.trim(),
+      });
+    } catch (error) {
+      console.error('Failed to save plugin config:', error);
+      return res.status(500).json({ error: 'Plugin-Konfiguration konnte nicht gespeichert werden.' });
+    }
+  }
+);
+
+app.post(
+  '/api/guilds/:guildId/plugins/:pluginId/test',
+  mutationRateLimit,
+  requireAuth,
+  requireTwoFactorPassed,
+  async (req: AuthRequest, res) => {
+    try {
+      const guildId = parseId(req.params.guildId);
+      if (!guildId) return res.status(400).json({ error: 'Ungültige Server-ID.' });
+      const pluginId = String(req.params.pluginId || '').trim();
+      const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
+      if (!access || !hasGuildRole(access.role, 'moderator')) {
+        return res.status(403).json({ error: 'Moderator-Berechtigung erforderlich.' });
+      }
+
+      const result = await runPluginTestAction(guildId, pluginId, req.authUser!.displayName);
+      return res.json(result);
+    } catch (error) {
+      console.error('Plugin test action failed:', error);
+      return res.status(500).json({ error: 'Plugin-Test fehlgeschlagen.' });
+    }
+  }
+);
+
+app.post(
+  '/api/guilds/:guildId/commands/sync-discord',
+  mutationRateLimit,
+  requireAuth,
+  requireTwoFactorPassed,
+  async (req: AuthRequest, res) => {
+    try {
+      const guildId = parseId(req.params.guildId);
+      if (!guildId) return res.status(400).json({ error: 'Ungültige Server-ID.' });
+      const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
+      if (!access || !hasGuildRole(access.role, 'admin')) {
+        return res.status(403).json({ error: 'Admin-Berechtigung erforderlich.' });
+      }
+
+      const syncResult = await syncGuildCustomSlashCommands(guildId);
+      return res.json(syncResult);
+    } catch (error) {
+      console.error('Failed to sync custom slash commands:', error);
+      return res.status(500).json({ error: 'Slash-Command-Sync fehlgeschlagen.' });
+    }
+  }
+);
+
+// ============================================================
 // PER-GUILD TEAM MEMBERSHIPS (MULTI-TENANT CO-ADMIN RBAC)
 // ============================================================
 app.get('/api/guilds/:guildId/memberships', requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
   try {
-    const guildId = Number(req.params.guildId);
+    const guildId = parseId(req.params.guildId);
+    if (!guildId) return res.status(400).json({ error: 'Invalid server ID.' });
     const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
     if (!access) return res.status(404).json({ error: 'Server not found.' });
 
@@ -560,9 +791,10 @@ app.get('/api/guilds/:guildId/memberships', requireAuth, requireTwoFactorPassed,
   }
 });
 
-app.post('/api/guilds/:guildId/memberships', requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
+app.post('/api/guilds/:guildId/memberships', mutationRateLimit, requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
   try {
-    const guildId = Number(req.params.guildId);
+    const guildId = parseId(req.params.guildId);
+    if (!guildId) return res.status(400).json({ error: 'Invalid server ID.' });
     const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
     if (!access || !hasGuildRole(access.role, 'admin')) {
       return res.status(403).json({ error: 'Only server owners or admins can invite team members.' });
@@ -598,10 +830,11 @@ app.post('/api/guilds/:guildId/memberships', requireAuth, requireTwoFactorPassed
   }
 });
 
-app.delete('/api/guilds/:guildId/memberships/:membershipId', requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
+app.delete('/api/guilds/:guildId/memberships/:membershipId', mutationRateLimit, requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
   try {
-    const guildId = Number(req.params.guildId);
-    const membershipId = Number(req.params.membershipId);
+    const guildId = parseId(req.params.guildId);
+    const membershipId = parseId(req.params.membershipId);
+    if (!guildId || !membershipId) return res.status(400).json({ error: 'Invalid ID.' });
     const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
     if (!access || !hasGuildRole(access.role, 'owner')) {
       return res.status(403).json({ error: 'Only the server owner can remove team members.' });
@@ -631,9 +864,10 @@ app.delete('/api/guilds/:guildId/memberships/:membershipId', requireAuth, requir
 // ============================================================
 // COMMAND CONFIGURATOR & LIVE EXECUTION
 // ============================================================
-app.post('/api/guilds/:guildId/commands', requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
+app.post('/api/guilds/:guildId/commands', mutationRateLimit, requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
   try {
-    const guildId = Number(req.params.guildId);
+    const guildId = parseId(req.params.guildId);
+    if (!guildId) return res.status(400).json({ error: 'Invalid server ID.' });
     const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
     if (!access || !hasGuildRole(access.role, 'admin')) {
       return res.status(403).json({ error: 'Admin access required.' });
@@ -673,10 +907,11 @@ app.post('/api/guilds/:guildId/commands', requireAuth, requireTwoFactorPassed, a
   }
 });
 
-app.patch('/api/guilds/:guildId/commands/:cmdId', requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
+app.patch('/api/guilds/:guildId/commands/:cmdId', mutationRateLimit, requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
   try {
-    const guildId = Number(req.params.guildId);
-    const cmdId = Number(req.params.cmdId);
+    const guildId = parseId(req.params.guildId);
+    const cmdId = parseId(req.params.cmdId);
+    if (!guildId || !cmdId) return res.status(400).json({ error: 'Invalid ID.' });
     const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
     if (!access || !hasGuildRole(access.role, 'moderator')) {
       return res.status(403).json({ error: 'Moderator access required.' });
@@ -713,10 +948,11 @@ app.patch('/api/guilds/:guildId/commands/:cmdId', requireAuth, requireTwoFactorP
   }
 });
 
-app.delete('/api/guilds/:guildId/commands/:cmdId', requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
+app.delete('/api/guilds/:guildId/commands/:cmdId', mutationRateLimit, requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
   try {
-    const guildId = Number(req.params.guildId);
-    const cmdId = Number(req.params.cmdId);
+    const guildId = parseId(req.params.guildId);
+    const cmdId = parseId(req.params.cmdId);
+    if (!guildId || !cmdId) return res.status(400).json({ error: 'Invalid ID.' });
     const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
     if (!access || !hasGuildRole(access.role, 'admin')) {
       return res.status(403).json({ error: 'Admin access required.' });
@@ -743,9 +979,10 @@ app.delete('/api/guilds/:guildId/commands/:cmdId', requireAuth, requireTwoFactor
   }
 });
 
-app.post('/api/guilds/:guildId/commands/execute', requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
+app.post('/api/guilds/:guildId/commands/execute', mutationRateLimit, requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
   try {
-    const guildId = Number(req.params.guildId);
+    const guildId = parseId(req.params.guildId);
+    if (!guildId) return res.status(400).json({ error: 'Invalid server ID.' });
     const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
     if (!access || !hasGuildRole(access.role, 'moderator')) {
       return res.status(403).json({ error: 'Moderator access required.' });
@@ -765,9 +1002,10 @@ app.post('/api/guilds/:guildId/commands/execute', requireAuth, requireTwoFactorP
 // ============================================================
 // ROLES & RBAC PERMISSIONS
 // ============================================================
-app.post('/api/guilds/:guildId/roles', requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
+app.post('/api/guilds/:guildId/roles', mutationRateLimit, requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
   try {
-    const guildId = Number(req.params.guildId);
+    const guildId = parseId(req.params.guildId);
+    if (!guildId) return res.status(400).json({ error: 'Invalid server ID.' });
     const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
     if (!access || !hasGuildRole(access.role, 'admin')) {
       return res.status(403).json({ error: 'Admin access required.' });
@@ -802,10 +1040,11 @@ app.post('/api/guilds/:guildId/roles', requireAuth, requireTwoFactorPassed, asyn
   }
 });
 
-app.patch('/api/guilds/:guildId/roles/:roleId', requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
+app.patch('/api/guilds/:guildId/roles/:roleId', mutationRateLimit, requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
   try {
-    const guildId = Number(req.params.guildId);
-    const roleId = Number(req.params.roleId);
+    const guildId = parseId(req.params.guildId);
+    const roleId = parseId(req.params.roleId);
+    if (!guildId || !roleId) return res.status(400).json({ error: 'Invalid ID.' });
     const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
     if (!access || !hasGuildRole(access.role, 'admin')) {
       return res.status(403).json({ error: 'Admin access required.' });
@@ -839,10 +1078,11 @@ app.patch('/api/guilds/:guildId/roles/:roleId', requireAuth, requireTwoFactorPas
   }
 });
 
-app.delete('/api/guilds/:guildId/roles/:roleId', requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
+app.delete('/api/guilds/:guildId/roles/:roleId', mutationRateLimit, requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
   try {
-    const guildId = Number(req.params.guildId);
-    const roleId = Number(req.params.roleId);
+    const guildId = parseId(req.params.guildId);
+    const roleId = parseId(req.params.roleId);
+    if (!guildId || !roleId) return res.status(400).json({ error: 'Invalid ID.' });
     const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
     if (!access || !hasGuildRole(access.role, 'admin')) {
       return res.status(403).json({ error: 'Admin access required.' });
@@ -872,9 +1112,10 @@ app.delete('/api/guilds/:guildId/roles/:roleId', requireAuth, requireTwoFactorPa
 // ============================================================
 // DISCORD SERVER GENERATOR
 // ============================================================
-app.post('/api/guilds/:guildId/generator/apply', requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
+app.post('/api/guilds/:guildId/generator/apply', mutationRateLimit, requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
   try {
-    const guildId = Number(req.params.guildId);
+    const guildId = parseId(req.params.guildId);
+    if (!guildId) return res.status(400).json({ error: 'Invalid server ID.' });
     const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
     if (!access || !hasGuildRole(access.role, 'admin')) {
       return res.status(403).json({ error: 'Admin access required.' });
@@ -950,7 +1191,8 @@ app.post('/api/guilds/:guildId/generator/apply', requireAuth, requireTwoFactorPa
 // ============================================================
 app.get('/api/guilds/:guildId/logs', requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
   try {
-    const guildId = Number(req.params.guildId);
+    const guildId = parseId(req.params.guildId);
+    if (!guildId) return res.status(400).json({ error: 'Invalid server ID.' });
     const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
     if (!access) return res.status(404).json({ error: 'Server not found.' });
 
@@ -963,9 +1205,10 @@ app.get('/api/guilds/:guildId/logs', requireAuth, requireTwoFactorPassed, async 
   }
 });
 
-app.post('/api/guilds/:guildId/logs/test-automod', requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
+app.post('/api/guilds/:guildId/logs/test-automod', mutationRateLimit, requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
   try {
-    const guildId = Number(req.params.guildId);
+    const guildId = parseId(req.params.guildId);
+    if (!guildId) return res.status(400).json({ error: 'Invalid server ID.' });
     const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
     if (!access || !hasGuildRole(access.role, 'moderator')) {
       return res.status(403).json({ error: 'Moderator access required.' });
@@ -990,11 +1233,13 @@ app.post('/api/guilds/:guildId/logs/test-automod', requireAuth, requireTwoFactor
       actorName: 'MeeTwo Auto-Mod',
       targetName: testTarget,
       channelName: allowedGuild.modLogChannel,
-      details: `Auto-Mod filter test · Action: ${allowedGuild.modulesConfig.automod.punishment.toUpperCase()} · Posted to ${allowedGuild.modLogChannel}.`,
-      postedToDiscord: posted || true,
+      details: `Auto-Mod filter test · Action: ${allowedGuild.modulesConfig.automod.punishment.toUpperCase()} · ${
+        posted ? `Posted to ${allowedGuild.modLogChannel}` : 'Logged locally (Discord bot offline)'
+      }.`,
+      postedToDiscord: posted,
     });
 
-    return res.status(201).json({ log: entry });
+    return res.status(201).json({ log: entry, postedToDiscord: posted });
   } catch (error) {
     console.error('Failed to create test automod log:', error);
     return res.status(500).json({ error: 'Auto-Mod test log could not be created.' });
@@ -1002,7 +1247,8 @@ app.post('/api/guilds/:guildId/logs/test-automod', requireAuth, requireTwoFactor
 });
 
 app.get('/api/guilds/:guildId/events', requireAuth, requireTwoFactorPassed, async (req: AuthRequest, res) => {
-  const guildId = Number(req.params.guildId);
+  const guildId = parseId(req.params.guildId);
+  if (!guildId) return res.status(400).json({ error: 'Invalid server ID.' });
   const access = await getGuildAccessForUser(guildId, req.authUser!.uid, req.authUser!.email);
   if (!access) return res.status(404).json({ error: 'Server not found.' });
 
@@ -1031,7 +1277,7 @@ app.get('/api/guilds/:guildId/events', requireAuth, requireTwoFactorPassed, asyn
 });
 
 // ============================================================
-// SERVER BOOTSTRAP
+// SERVER BOOTSTRAP & GRACEFUL SHUTDOWN
 // ============================================================
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
@@ -1048,10 +1294,30 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`MeeTwo Global Control Center listening on http://0.0.0.0:${PORT}`);
     void startDiscordBotIfConfigured();
   });
+
+  let shuttingDown = false;
+  const gracefulShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[MeeTwo] ${signal} empfangen – fahre Bot, Scheduler, HTTP-Server & PostgreSQL sauber herunter...`);
+    await shutdownDiscordBot();
+    httpServer.close(async () => {
+      try {
+        await createPool().end();
+      } catch {
+        // Pool already closed
+      }
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+
+  process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
+  process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
 }
 
 startServer().catch((err) => {
