@@ -1136,6 +1136,184 @@ async function handleSlashInteraction(interaction: ChatInputCommandInteraction) 
   }
 }
 
+const BASE_GATEWAY_INTENTS = [
+  GatewayIntentBits.Guilds,
+  GatewayIntentBits.GuildMessages,
+  GatewayIntentBits.GuildMessageReactions,
+  GatewayIntentBits.GuildVoiceStates,
+  GatewayIntentBits.GuildInvites,
+  GatewayIntentBits.GuildModeration,
+];
+
+interface IntentProfile {
+  label: string;
+  intents: GatewayIntentBits[];
+  missingPrivileged: string[];
+}
+
+const INTENT_PROFILES: IntentProfile[] = [
+  {
+    label: 'full (GuildMembers + MessageContent)',
+    intents: [...BASE_GATEWAY_INTENTS, GatewayIntentBits.GuildMembers, GatewayIntentBits.MessageContent],
+    missingPrivileged: [],
+  },
+  {
+    label: 'message-content (MessageContent only)',
+    intents: [...BASE_GATEWAY_INTENTS, GatewayIntentBits.MessageContent],
+    missingPrivileged: ['Server Members Intent (GuildMembers)'],
+  },
+  {
+    label: 'guild-members (GuildMembers only)',
+    intents: [...BASE_GATEWAY_INTENTS, GatewayIntentBits.GuildMembers],
+    missingPrivileged: ['Message Content Intent (MessageContent)'],
+  },
+  {
+    label: 'standard (non-privileged intents only)',
+    intents: [...BASE_GATEWAY_INTENTS],
+    missingPrivileged: ['Server Members Intent (GuildMembers)', 'Message Content Intent (MessageContent)'],
+  },
+];
+
+function isDisallowedIntentsError(error: unknown): boolean {
+  if (!error) return false;
+  const message = error instanceof Error ? error.message : String(error);
+  return /disallowed intents|4014/i.test(message);
+}
+
+function attachDiscordClientListeners(client: Client, token: string, profile: IntentProfile): void {
+  client.on('error', (err) => {
+    console.warn('[MeeTwo Discord Client Warning]:', err instanceof Error ? err.message : err);
+  });
+
+  client.once('ready', async (readyClient) => {
+    botReady = true;
+    botTag = readyClient.user.tag;
+    connectedGuildCount = readyClient.guilds.cache.size;
+    console.log(
+      `MeeTwo Discord Bot connected as ${readyClient.user.tag} across ${connectedGuildCount} guilds [intents: ${profile.label}]`
+    );
+
+    if (profile.missingPrivileged.length > 0) {
+      console.warn(
+        `[MeeTwo Intents] Bot online in fallback mode. Enable ${profile.missingPrivileged.join(' & ')} in Discord Developer Portal -> Bot -> Privileged Gateway Intents for Welcome/Auto-Mod/Prefix features.`
+      );
+    }
+
+    // Warm up invite caches for Invite Tracker
+    for (const guild of readyClient.guilds.cache.values()) {
+      await cacheGuildInvites(guild);
+    }
+
+    // Start persistent 30s background scheduler (giveaways, polls, reminders, birthdays, timers, social feeds)
+    startBackgroundScheduler(() => discordClient);
+
+    // Register all global Discord Slash Commands automatically
+    try {
+      const rest = new REST({ version: '10' }).setToken(token);
+      await rest.put(Routes.applicationCommands(readyClient.user.id), {
+        body: buildGlobalSlashCommands(),
+      });
+      console.log('MeeTwo global Slash Commands synchronized with Discord API.');
+    } catch (slashErr) {
+      console.warn('Slash command registration warning:', slashErr);
+    }
+  });
+
+  client.on('interactionCreate', async (interaction) => {
+    if (interaction.isChatInputCommand()) {
+      await handleSlashInteraction(interaction);
+      return;
+    }
+    if (interaction.isButton() && interaction.guild && discordClient) {
+      const guildRecord = await getGuildByDiscordId(interaction.guild.id);
+      if (!guildRecord) return;
+      const ctx = createGuildPluginContext(discordClient, guildRecord);
+      await pluginRegistry.dispatchEvent({ type: 'buttonInteraction', interaction }, ctx);
+    }
+  });
+
+  client.on('guildMemberAdd', async (member) => {
+    if (!discordClient) return;
+    const guildRecord = await getGuildByDiscordId(member.guild.id);
+    if (!guildRecord) return;
+    const ctx = createGuildPluginContext(discordClient, guildRecord);
+    await pluginRegistry.dispatchEvent({ type: 'guildMemberAdd', member }, ctx);
+  });
+
+  client.on('guildMemberRemove', async (member) => {
+    if (!discordClient) return;
+    const guildRecord = await getGuildByDiscordId(member.guild.id);
+    if (!guildRecord) return;
+    const ctx = createGuildPluginContext(discordClient, guildRecord);
+    await pluginRegistry.dispatchEvent({ type: 'guildMemberRemove', member }, ctx);
+  });
+
+  client.on('guildMemberUpdate', async (oldMember, newMember) => {
+    if (!discordClient) return;
+    const guildRecord = await getGuildByDiscordId(newMember.guild.id);
+    if (!guildRecord) return;
+    const ctx = createGuildPluginContext(discordClient, guildRecord);
+    await pluginRegistry.dispatchEvent({ type: 'guildMemberUpdate', oldMember, newMember }, ctx);
+  });
+
+  client.on('messageReactionAdd', async (reaction, user) => {
+    if (!discordClient || user.bot || !reaction.message.guild) return;
+    const guildRecord = await getGuildByDiscordId(reaction.message.guild.id);
+    if (!guildRecord) return;
+    const ctx = createGuildPluginContext(discordClient, guildRecord);
+    await pluginRegistry.dispatchEvent({ type: 'messageReactionAdd', reaction, user }, ctx);
+  });
+
+  client.on('messageReactionRemove', async (reaction, user) => {
+    if (!discordClient || user.bot || !reaction.message.guild) return;
+    const guildRecord = await getGuildByDiscordId(reaction.message.guild.id);
+    if (!guildRecord) return;
+    const ctx = createGuildPluginContext(discordClient, guildRecord);
+    await pluginRegistry.dispatchEvent({ type: 'messageReactionRemove', reaction, user }, ctx);
+  });
+
+  client.on('voiceStateUpdate', async (oldState, newState) => {
+    if (!discordClient) return;
+    const guildRecord = await getGuildByDiscordId(newState.guild.id);
+    if (!guildRecord) return;
+    const ctx = createGuildPluginContext(discordClient, guildRecord);
+    await pluginRegistry.dispatchEvent({ type: 'voiceStateUpdate', oldState, newState }, ctx);
+  });
+
+  client.on('guildCreate', async (guild) => {
+    if (discordClient) connectedGuildCount = discordClient.guilds.cache.size;
+    await cacheGuildInvites(guild);
+  });
+
+  client.on('guildDelete', () => {
+    if (discordClient) connectedGuildCount = discordClient.guilds.cache.size;
+  });
+
+  client.on('messageCreate', async (message) => {
+    if (message.author.bot || !message.guild || !discordClient) return;
+    const guildRecord = await getGuildByDiscordId(message.guild.id);
+    if (!guildRecord) return;
+
+    const ctx = createGuildPluginContext(discordClient, guildRecord);
+    const blockedByAutoMod = await pluginRegistry.dispatchEvent({ type: 'messageCreate', message }, ctx);
+    if (blockedByAutoMod) return;
+
+    // Prefix Command Execution
+    const prefix = guildRecord.prefix || '!';
+    if (message.content.startsWith(prefix)) {
+      const result = await executeCommandEngine(
+        guildRecord.id,
+        message.content,
+        message.author.username,
+        message.author.id
+      );
+      if (result.reply) {
+        await message.reply(result.reply).catch(() => null);
+      }
+    }
+  });
+}
+
 export async function startDiscordBotIfConfigured(): Promise<void> {
   const token = process.env.DISCORD_BOT_TOKEN;
   if (!token || discordClient) {
@@ -1145,147 +1323,35 @@ export async function startDiscordBotIfConfigured(): Promise<void> {
   ensurePluginsRegistered();
   await pluginRegistry.initializeAll();
 
-  try {
-    discordClient = new Client({
-      intents: [
-        GatewayIntentBits.Guilds,
-        GatewayIntentBits.GuildMessages,
-        GatewayIntentBits.MessageContent,
-        GatewayIntentBits.GuildMembers,
-        GatewayIntentBits.GuildMessageReactions,
-        GatewayIntentBits.GuildVoiceStates,
-        GatewayIntentBits.GuildInvites,
-        GatewayIntentBits.GuildModeration,
-      ],
+  for (const profile of INTENT_PROFILES) {
+    const candidateClient = new Client({
+      intents: profile.intents,
       partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.GuildMember],
     });
+    attachDiscordClientListeners(candidateClient, token, profile);
 
-    discordClient.once('ready', async (readyClient) => {
-      botReady = true;
-      botTag = readyClient.user.tag;
-      connectedGuildCount = readyClient.guilds.cache.size;
-      console.log(`MeeTwo Discord Bot connected as ${readyClient.user.tag} across ${connectedGuildCount} guilds`);
+    try {
+      discordClient = candidateClient;
+      await candidateClient.login(token);
+      return;
+    } catch (error) {
+      candidateClient.removeAllListeners();
+      await candidateClient.destroy().catch(() => null);
+      discordClient = null;
+      botReady = false;
 
-      // Warm up invite caches for Invite Tracker
-      for (const guild of readyClient.guilds.cache.values()) {
-        await cacheGuildInvites(guild);
+      if (isDisallowedIntentsError(error)) {
+        continue;
       }
 
-      // Start persistent 30s background scheduler (giveaways, polls, reminders, birthdays, timers, social feeds)
-      startBackgroundScheduler(() => discordClient);
-
-      // Register all global Discord Slash Commands automatically
-      try {
-        const rest = new REST({ version: '10' }).setToken(token);
-        await rest.put(Routes.applicationCommands(readyClient.user.id), {
-          body: buildGlobalSlashCommands(),
-        });
-        console.log('MeeTwo global Slash Commands synchronized with Discord API.');
-      } catch (slashErr) {
-        console.error('Slash command registration warning:', slashErr);
-      }
-    });
-
-    discordClient.on('interactionCreate', async (interaction) => {
-      if (interaction.isChatInputCommand()) {
-        await handleSlashInteraction(interaction);
-        return;
-      }
-      if (interaction.isButton() && interaction.guild && discordClient) {
-        const guildRecord = await getGuildByDiscordId(interaction.guild.id);
-        if (!guildRecord) return;
-        const ctx = createGuildPluginContext(discordClient, guildRecord);
-        await pluginRegistry.dispatchEvent({ type: 'buttonInteraction', interaction }, ctx);
-      }
-    });
-
-    discordClient.on('guildMemberAdd', async (member) => {
-      if (!discordClient) return;
-      const guildRecord = await getGuildByDiscordId(member.guild.id);
-      if (!guildRecord) return;
-      const ctx = createGuildPluginContext(discordClient, guildRecord);
-      await pluginRegistry.dispatchEvent({ type: 'guildMemberAdd', member }, ctx);
-    });
-
-    discordClient.on('guildMemberRemove', async (member) => {
-      if (!discordClient) return;
-      const guildRecord = await getGuildByDiscordId(member.guild.id);
-      if (!guildRecord) return;
-      const ctx = createGuildPluginContext(discordClient, guildRecord);
-      await pluginRegistry.dispatchEvent({ type: 'guildMemberRemove', member }, ctx);
-    });
-
-    discordClient.on('guildMemberUpdate', async (oldMember, newMember) => {
-      if (!discordClient) return;
-      const guildRecord = await getGuildByDiscordId(newMember.guild.id);
-      if (!guildRecord) return;
-      const ctx = createGuildPluginContext(discordClient, guildRecord);
-      await pluginRegistry.dispatchEvent({ type: 'guildMemberUpdate', oldMember, newMember }, ctx);
-    });
-
-    discordClient.on('messageReactionAdd', async (reaction, user) => {
-      if (!discordClient || user.bot || !reaction.message.guild) return;
-      const guildRecord = await getGuildByDiscordId(reaction.message.guild.id);
-      if (!guildRecord) return;
-      const ctx = createGuildPluginContext(discordClient, guildRecord);
-      await pluginRegistry.dispatchEvent({ type: 'messageReactionAdd', reaction, user }, ctx);
-    });
-
-    discordClient.on('messageReactionRemove', async (reaction, user) => {
-      if (!discordClient || user.bot || !reaction.message.guild) return;
-      const guildRecord = await getGuildByDiscordId(reaction.message.guild.id);
-      if (!guildRecord) return;
-      const ctx = createGuildPluginContext(discordClient, guildRecord);
-      await pluginRegistry.dispatchEvent({ type: 'messageReactionRemove', reaction, user }, ctx);
-    });
-
-    discordClient.on('voiceStateUpdate', async (oldState, newState) => {
-      if (!discordClient) return;
-      const guildRecord = await getGuildByDiscordId(newState.guild.id);
-      if (!guildRecord) return;
-      const ctx = createGuildPluginContext(discordClient, guildRecord);
-      await pluginRegistry.dispatchEvent({ type: 'voiceStateUpdate', oldState, newState }, ctx);
-    });
-
-    discordClient.on('guildCreate', async (guild) => {
-      if (discordClient) connectedGuildCount = discordClient.guilds.cache.size;
-      await cacheGuildInvites(guild);
-    });
-
-    discordClient.on('guildDelete', () => {
-      if (discordClient) connectedGuildCount = discordClient.guilds.cache.size;
-    });
-
-    discordClient.on('messageCreate', async (message) => {
-      if (message.author.bot || !message.guild || !discordClient) return;
-      const guildRecord = await getGuildByDiscordId(message.guild.id);
-      if (!guildRecord) return;
-
-      const ctx = createGuildPluginContext(discordClient, guildRecord);
-      const blockedByAutoMod = await pluginRegistry.dispatchEvent({ type: 'messageCreate', message }, ctx);
-      if (blockedByAutoMod) return;
-
-      // Prefix Command Execution
-      const prefix = guildRecord.prefix || '!';
-      if (message.content.startsWith(prefix)) {
-        const result = await executeCommandEngine(
-          guildRecord.id,
-          message.content,
-          message.author.username,
-          message.author.id
-        );
-        if (result.reply) {
-          await message.reply(result.reply).catch(() => null);
-        }
-      }
-    });
-
-    await discordClient.login(token);
-  } catch (error) {
-    console.error('Failed to connect MeeTwo Discord Bot (continuing in dashboard mode):', error);
-    botReady = false;
-    discordClient = null;
+      console.error('Failed to connect MeeTwo Discord Bot (continuing in dashboard mode):', error);
+      return;
+    }
   }
+
+  console.warn(
+    '[MeeTwo Discord Bot] Unable to connect with any intent profile (continuing in dashboard mode).'
+  );
 }
 
 export async function shutdownDiscordBot(): Promise<void> {
